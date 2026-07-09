@@ -538,3 +538,209 @@ def test_stamp_session_meta_merges_not_clobbers(tmp_path):
 def test_stamp_session_meta_noop_when_missing(tmp_path):
     (tmp_path / "sessions").mkdir()
     stamp_session_meta(tmp_path / "sessions", "SES_NOPE", {"x": 1})  # must not raise
+
+
+# ── staged branch intent: /rewind × /model (0028) ─────────────────────────
+
+
+def _assert_composed_branch(paths, *, at_turn: int, model: str = "claude-test"):
+    """Child meta/events for a rewind+swap branch: fork point AND override."""
+    metas = _session_metas(paths)
+    assert len(metas) == 2
+    child_sid, child = _find_child(metas)
+    assert child["branched_at_turn"] == at_turn
+    assert child["provider_override"] == {"name": "anthropic", "model": model}
+
+    events = _events(paths, child_sid)
+    assert sum(e["type"] == EventType.SESSION_BRANCHED for e in events) == 1
+    swapped = [e for e in events if e["type"] == EventType.PROVIDER_SWAPPED]
+    assert len(swapped) == 1
+    assert swapped[0]["payload"]["to_model"] == model
+
+    snapshot = (paths.sessions_dir / child_sid / "config.snapshot.yml").read_text()
+    assert "anthropic" in snapshot and model in snapshot
+    return child_sid, child
+
+
+def test_rewind_then_model_composes(tmp_path, monkeypatch):
+    provider = FakeProvider([_resp("a1"), _resp("a2"), _resp("a3")])
+    _patch_provider_build(monkeypatch, provider)
+    app, out, paths = _build_app(
+        tmp_path,
+        ["one", "two", "/rewind 1", "/model anthropic/claude-test", "branch prompt"],
+        provider)
+    app.run()
+
+    child_sid, child = _assert_composed_branch(paths, at_turn=1)
+    assert child["restored_message_count"] == 2  # turn 1 only — rewind survived /model
+    turns = [e["content"]["user_input"] for e in _events(paths, child_sid)
+             if e["type"] == EventType.TURN_STARTED]
+    assert turns == ["branch prompt"]
+    assert "branches at turn 1" in out.getvalue()  # staging echoed the armed target
+
+
+def test_model_then_rewind_composes(tmp_path, monkeypatch):
+    # Order-independence: staging the swap first must survive arming the rewind.
+    provider = FakeProvider([_resp("a1"), _resp("a2"), _resp("a3")])
+    _patch_provider_build(monkeypatch, provider)
+    app, out, paths = _build_app(
+        tmp_path,
+        ["one", "two", "/model anthropic/claude-test", "/rewind 1", "branch prompt"],
+        provider)
+    app.run()
+
+    _, child = _assert_composed_branch(paths, at_turn=1)
+    assert child["restored_message_count"] == 2
+    assert "on anthropic/claude-test" in out.getvalue()  # arm message shows the swap
+
+
+def test_model_staged_then_eof_creates_no_branch(tmp_path, monkeypatch):
+    # THE 0028 behavior change: /model alone no longer mints a session —
+    # abandoning a staged swap creates nothing (branch-on-submit).
+    provider = FakeProvider([_resp("a1")])
+    _patch_provider_build(monkeypatch, provider)
+    app, out, paths = _build_app(
+        tmp_path, ["one", "/model anthropic/claude-test"], provider)
+    app.run()
+
+    assert len(_session_metas(paths)) == 1
+    assert app._cfg.provider.model == "fake-1"  # effective config untouched
+
+
+def test_empty_input_cancels_rewind_and_staged_swap(tmp_path, monkeypatch):
+    provider = FakeProvider([_resp("a1"), _resp("a2")])
+    _patch_provider_build(monkeypatch, provider)
+    app, out, paths = _build_app(
+        tmp_path,
+        ["one", "/rewind 1", "/model anthropic/claude-test", "", "still here"],
+        provider)
+    app.run()
+
+    assert "rewind + staged model swap cancelled" in out.getvalue()
+    metas = _session_metas(paths)
+    assert len(metas) == 1
+    (sid,) = metas
+    turns = [e["content"]["user_input"] for e in _events(paths, sid)
+             if e["type"] == EventType.TURN_STARTED]
+    assert turns == ["one", "still here"]  # same session, same model
+    assert app._cfg.provider.model == "fake-1"
+
+
+def test_model_restage_replaces(tmp_path, monkeypatch):
+    provider = FakeProvider([_resp("a1"), _resp("a2")])
+    _patch_provider_build(monkeypatch, provider)
+    app, out, paths = _build_app(
+        tmp_path,
+        ["one", "/model anthropic/first", "/model anthropic/second", "go"],
+        provider)
+    app.run()
+
+    _, child = _find_child(_session_metas(paths))
+    assert child["provider_override"]["model"] == "second"
+
+
+def test_model_back_to_current_unstages(tmp_path, monkeypatch):
+    provider = FakeProvider([_resp("a1"), _resp("a2")])
+    _patch_provider_build(monkeypatch, provider)
+    app, out, paths = _build_app(
+        tmp_path,
+        ["one", "/model anthropic/other", "/model fake-1", "go"],
+        provider)
+    app.run()
+
+    assert "staged swap cleared" in out.getvalue()
+    metas = _session_metas(paths)
+    assert len(metas) == 1  # unstaged → "go" ran in the same session
+    (sid,) = metas
+    turns = [e["content"]["user_input"] for e in _events(paths, sid)
+             if e["type"] == EventType.TURN_STARTED]
+    assert turns == ["one", "go"]
+
+
+def test_rewind_inline_model_sugar(tmp_path, monkeypatch):
+    provider = FakeProvider([_resp("a1"), _resp("a2"), _resp("a3")])
+    _patch_provider_build(monkeypatch, provider)
+    app, out, paths = _build_app(
+        tmp_path,
+        ["one", "two", "/rewind 1 anthropic/claude-test", "branch prompt"],
+        provider)
+    app.run()
+
+    _, child = _assert_composed_branch(paths, at_turn=1)
+    assert child["restored_message_count"] == 2
+
+
+def test_rewind_sugar_bad_model_aborts_whole_command(tmp_path):
+    # Bad model arg must not half-apply: the rewind is NOT armed either.
+    provider = FakeProvider([_resp("a1"), _resp("a2")])
+    app, out, paths = _build_app(
+        tmp_path, ["one", "/rewind 1 nope/xyz", "still here"], provider)
+    app.run()
+
+    assert "unknown provider" in out.getvalue()
+    metas = _session_metas(paths)
+    assert len(metas) == 1
+    (sid,) = metas
+    turns = [e["content"]["user_input"] for e in _events(paths, sid)
+             if e["type"] == EventType.TURN_STARTED]
+    assert turns == ["one", "still here"]  # ran at the tip, same session
+
+
+def test_retry_with_model_override(tmp_path, monkeypatch):
+    provider = FakeProvider([_resp("first roll"), _resp("gemini roll")])
+    _patch_provider_build(monkeypatch, provider)
+    app, out, paths = _build_app(
+        tmp_path, ["ask me", "/retry anthropic/claude-test"], provider)
+    app.run()
+
+    child_sid, child = _assert_composed_branch(paths, at_turn=0)
+    assert child["retry_of_turn"] == 1
+    turns = [e["content"]["user_input"] for e in _events(paths, child_sid)
+             if e["type"] == EventType.TURN_STARTED]
+    assert turns == ["ask me"]  # verbatim resend, new model
+
+
+def test_retry_consumes_staged_swap(tmp_path, monkeypatch):
+    provider = FakeProvider([_resp("r1"), _resp("r2")])
+    _patch_provider_build(monkeypatch, provider)
+    app, out, paths = _build_app(
+        tmp_path, ["ask me", "/model anthropic/claude-test", "/retry"], provider)
+    app.run()
+
+    child_sid, child = _assert_composed_branch(paths, at_turn=0)
+    assert child["retry_of_turn"] == 1
+
+
+def test_tab_switch_drops_staged_swap(tmp_path, monkeypatch):
+    provider = FakeProvider([_resp("r1"), _resp("r2"), _resp("r3")])
+    _patch_provider_build(monkeypatch, provider)
+    app, out, paths = _build_app(
+        tmp_path,
+        ["one", "/rewind 0", "branch prompt", "/model anthropic/other",
+         "/tab 1", "go"],
+        provider)
+    app.run()
+
+    assert "dropped" in out.getvalue()
+    metas = _session_metas(paths)
+    assert len(metas) == 2  # parent + first branch only; no swap branch
+    child_sid, child = _find_child(metas)
+    assert "provider_override" not in child
+    parent_turns = [e["content"]["user_input"]
+                    for e in _events(paths, child["resumed_from"])
+                    if e["type"] == EventType.TURN_STARTED]
+    assert parent_turns == ["one", "go"]  # "go" ran plain in the parent tab
+
+
+def test_prompt_prefix_shows_armed_intent(tmp_path):
+    from dataclasses import replace
+    provider = FakeProvider([])
+    app, out, paths = _build_app(tmp_path, [], provider)
+
+    assert app._prompt_prefix() == "❯ "
+    app._rewind_target = 2
+    assert app._prompt_prefix() == "⑂2 ❯ "
+    app._staged_swap = (provider, replace(app._cfg.provider, model="gemini-x"))
+    assert app._prompt_prefix() == "⑂2 ⑇gemini-x ❯ "
+    app._rewind_target = None
+    assert app._prompt_prefix() == "⑇gemini-x ❯ "

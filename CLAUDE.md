@@ -7,7 +7,7 @@ of: **the runtime mediates, the model drives, plugins extend.**
 | | |
 |---|---|
 | Source | ~19,600 lines Python |
-| Tests | 768 unit passing (+ real-API integration, auto-skip without keys) |
+| Tests | 835 unit passing (+ real-API integration, auto-skip without keys) |
 | Providers | Gemini + Vertex Gemini (`google-genai`), Anthropic, Ollama, llama.cpp (OpenAI-compat) |
 | Sub-agents | dispatch as a tool (0020); external specs via `arc.subagents` entry-point |
 | MCP | consumes external MCP servers via the built-in `mcp` plugin (0025) |
@@ -99,10 +99,12 @@ arc wipe [--all|--sessions|--llm|--history|--pricing-cache|--dry-run]
 arc --home <path> <cmd>      override ARC_HOME for one invocation
 ```
 
-In-TUI **time travel** (0026): `/rewind` (←/→ turn walker, branch-on-submit),
-`/retry`, `/model` (session-scoped provider swap), `/tab` + alt+1..9 (branches
-open in a live tab beside the parent; `tui.tabs_max` caps them). Lineage lands
-in the child `meta.json` and the `session.branched` event.
+In-TUI **time travel** (0026/0028): `/rewind` (←/→ turn walker, branch-on-submit),
+`/retry [prov/X]`, `/model` (session-scoped provider swap — STAGED since 0028:
+branches on next prompt submit, composes with an armed rewind in either order;
+`/rewind N prov/X` is the one-liner), `/tab` + alt+1..9 (branches open in a
+live tab beside the parent; `tui.tabs_max` caps them). Lineage lands in the
+child `meta.json` and the `session.branched` event.
 
 ## Out-of-tree plugins
 
@@ -268,6 +270,7 @@ interactive print. Both use the comment-preserving writer at
 
 | Phase | Doc | What landed |
 |---|---|---|
+| 5.5 | `_design/0028-rewind-model-compose.md` | Staged branch intent: `/rewind` × `/model` compose (branch at turn N on a different model, either order), `/rewind N prov/X` + `/retry prov/X` sugar, `/model` becomes branch-on-submit (no more zero-turn swap branches), ⑇ badge on timeline lanes. Deviations: `_deviations/0002`. |
 | 5.4 | `_design/0027-visual-timeline.md` | Visual session timeline: `arc.timeline` package (scan/summarize/detail/render) projects the session forest into self-contained static HTML (`sessions/timeline.html` + per-session `session.html`); `timeline` builtin plugin regenerates on session end; `arc timeline [--open] [--rebuild]`. Lineage meta-first with `session.branched` event fallback. Phase e (diff panel + divergence badges) pending. |
 | 5.3 | `_design/0026-interactive-time-travel.md` | In-TUI time travel: `/rewind` (arrow-key turn walker, branch-on-submit), `/retry`, `/model` (session-scoped provider swap, effective-config snapshot), tabs (`/tab`, alt+1..9, `tui.tabs_max`). Lineage via `stamp_session_meta` + `session.branched`/`provider.swapped` events. |
 | 5.2 | `_design/0025-mcp-client-integration.md` | `mcp` plugin: consume external MCP servers (stdio + streamable-HTTP), tools→registry, `arc mcp add/remove/list/status`, setup section. Impl notes below. |

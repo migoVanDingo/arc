@@ -187,14 +187,16 @@ def render_help() -> Group:
         Text("  /replay               cross-provider replay menu — pick a session "
              "and re-run it against any provider/model (0019)"),
         Text(),
-        Text("time travel (0026)", style="bold"),
+        Text("time travel (0026/0028)", style="bold"),
         Text("  /rewind               show the turn map of this conversation"),
-        Text("  /rewind N             arm a branch at turn N — the next prompt "
-             "forks the conversation there (empty input cancels)"),
-        Text("  /retry                re-ask the last prompt on a fresh branch "
-             "(same question, new roll)"),
-        Text("  /model X | prov/X     continue this conversation on another "
-             "model — session-scoped, config.yml untouched"),
+        Text("  /rewind N [prov/X]    arm a branch at turn N — the next prompt "
+             "forks the conversation there, optionally onto another model "
+             "(empty input cancels)"),
+        Text("  /retry [prov/X]       re-ask the last prompt on a fresh branch "
+             "(same question, new roll — or another model)"),
+        Text("  /model X | prov/X     stage a model swap — the next prompt "
+             "branches (at the armed rewind target, else the tip) and "
+             "continues on X; session-scoped, config.yml untouched"),
         Text("  /tab [N]              list open tabs / switch (also alt+1…9); "
              "branches open in a new tab, /exit closes one"),
         Text("  note: branching starts a new session; the original stays "

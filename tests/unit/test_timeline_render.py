@@ -58,6 +58,21 @@ def test_script_close_sequence_in_tool_output_cannot_break_page():
     assert "alert(1)" in payload or "alert(1)" in payload  # still present, just inert
 
 
+def test_timeline_lane_badges_model_swap():
+    # 0028: same-prompt/different-model siblings must be tellable apart in
+    # the tree, not only in the click-detail panel. The badge is client-side
+    # JS, so assert the data carries the override and the JS renders it.
+    f = _forest()
+    f.nodes[1].provider_override = {"name": "anthropic", "model": "m2"}
+    out = render_timeline_html(f)
+    m = re.search(r'id="forest-data">(.*?)</script>', out, re.S)
+    data = json.loads(m.group(1).replace("<\\/", "</"))
+    assert data["nodes"][1]["provider_override"] == {"name": "anthropic", "model": "m2"}
+    js = out.split("</script>", 1)[1]  # the app script, after the data block
+    assert "shortModel" in js
+    assert "⑇" in js  # lane-label badge, not just the detail panel
+
+
 def test_timeline_stats_counts():
     out = render_timeline_html(_forest())
     assert "<b>2</b> sessions" in out
