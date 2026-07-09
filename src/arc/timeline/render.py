@@ -185,7 +185,10 @@ FOREST.edges.forEach(e => {
 rows.forEach(n => {
   const label = el("text", {x:10, y:nodeY(n)+NODE_H/2+4,
     class:"lane-label" + (n.parent_missing ? " orphan":"")}, svg);
-  label.textContent = (n.parent_missing ? "⚠ " : "") + shortSid(n.sid);
+  // ⑇ badge: same-prompt/different-model siblings (0028) are otherwise
+  // indistinguishable in the tree — the swap only shows on click.
+  const swap = n.provider_override ? " ⑇" + shortModel(n.provider_override.model||"") : "";
+  label.textContent = (n.parent_missing ? "⚠ " : "") + shortSid(n.sid) + swap;
 
   const cols = Math.max(1, n.turn_count);
   for (let i=0; i<cols; i++) {
@@ -199,6 +202,7 @@ rows.forEach(n => {
 });
 
 function shortSid(s){ return s.length>13 ? s.slice(0,6)+"…"+s.slice(-4) : s; }
+function shortModel(m){ return m.length>14 ? m.slice(0,13)+"…" : m; }
 function fmtTok(t){ const k=(t.input_tokens+t.output_tokens); return k>=1000?(k/1000).toFixed(1)+"k":k+""; }
 function fmtN(n){ return (n||0).toLocaleString(); }
 

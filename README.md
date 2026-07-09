@@ -256,16 +256,22 @@ Returns `Error: exit code N\n...` on failure.
 | 5 — Rerun | `arc rerun <id>` | Replay user inputs against fresh agent; regression test |
 | Compare | `arc compare <id1> <id2> [<id3> …]` | Side-by-side summary metrics + (for N=2) turn-by-turn diff (0019) |
 
-**Interactive time travel (0026).** Modes 1 and 4 are usable without leaving
-the TUI: `/rewind` walks turns with ←/→ and forks on your next prompt,
-`/retry` re-asks the last prompt on a fresh branch, `/model` continues the
-conversation on another provider/model (session-scoped), and `/tab` (alt+1…9)
-holds parallel branches side by side — the parent stays live.
+**Interactive time travel (0026/0028).** Modes 1 and 4 are usable without
+leaving the TUI: `/rewind` walks turns with ←/→ and forks on your next prompt,
+`/retry` re-asks the last prompt on a fresh branch, `/model` stages a swap to
+another provider/model (session-scoped), and `/tab` (alt+1…9) holds parallel
+branches side by side — the parent stays live. Rewind and swap **compose**
+(0028): `/rewind 1` + `/model gemini/gemini-2.5-pro` (either order, or the
+one-liner `/rewind 1 gemini/gemini-2.5-pro`) forks turn 1 onto the other
+model — ask the same question in two branches and compare runs, tab by tab.
+`/retry anthropic/claude-haiku-4-5` is the shortest A/B: same prompt,
+different model. All branch commands are branch-on-submit — nothing is
+created until you commit a prompt, and empty input cancels the staged intent.
 
 **Visual timeline (0027).** `arc timeline --open` renders the whole session
 forest as a self-contained HTML page in the sessions dir: lanes per session,
-fork edges dropping from a parent turn to the child, click a node for detail
-and a copyable branch command. The `timeline` builtin plugin keeps it fresh
+fork edges dropping from a parent turn to the child (model-swap branches
+badged `⑇model`), click a node for detail and a copyable branch command. The `timeline` builtin plugin keeps it fresh
 on every session end.
 
 Sessions carry chain metadata (`replay_of`, `resumed_from`, `branched_at_turn`,

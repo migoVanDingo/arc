@@ -84,6 +84,10 @@ class TUIApp:
         self._tabs: list[_Tab] = [_Tab(session)]
         self._focus = 0
         self._rewind_target: int | None = None
+        # Staged model swap (0028): (provider instance, ProviderConfig).
+        # Half of the branch intent pair — materialized with _rewind_target
+        # on prompt submit; anything invalidating the branch point drops both.
+        self._staged_swap: tuple[Any, Any] | None = None
         # Resolve & cache the active theme so render.py + dialogs see it.
         # If the caller injected its own Console (tests), push our theme
         # onto it so the arc.* named styles resolve there too.
@@ -203,10 +207,18 @@ class TUIApp:
 
                 text = text.strip()
                 if not text:
-                    if self._rewind_target is not None:
+                    if self._rewind_target is not None or self._staged_swap is not None:
+                        bits = []
+                        if self._rewind_target is not None:
+                            bits.append("rewind")
+                        if self._staged_swap is not None:
+                            bits.append("staged model swap")
                         self._rewind_target = None
+                        self._staged_swap = None
+                        cur = self._cfg.provider
                         self._console.print(
-                            "[arc.dim]rewind cancelled — back at the tip[/arc.dim]"
+                            f"[arc.dim]{' + '.join(bits)} cancelled — back at "
+                            f"the tip on {cur.name}/{cur.model}[/arc.dim]"
                         )
                     continue
 
@@ -215,12 +227,18 @@ class TUIApp:
                         break  # /exit or /quit returned True
                     continue
 
-                # Armed rewind: branch-on-submit — the session is only
-                # created now that the user committed a prompt (0026).
-                if self._rewind_target is not None:
+                # Armed branch intent: branch-on-submit — the session is only
+                # created now that the user committed a prompt (0026/0028).
+                # Rewind target and staged swap compose; either alone works
+                # (swap-only branches at the tip).
+                if self._rewind_target is not None or self._staged_swap is not None:
                     n = self._rewind_target
+                    staged = self._staged_swap
                     self._rewind_target = None
-                    if not self._rebuild_session(n):
+                    self._staged_swap = None
+                    provider, pcfg = staged if staged is not None else (None, None)
+                    if not self._rebuild_session(n, provider=provider,
+                                                 provider_cfg=pcfg):
                         continue
 
                 self._run_one_turn(text)
@@ -255,9 +273,14 @@ class TUIApp:
             self._console.print(f"[arc.error]turn error: {outcome.error}[/arc.error]")
 
     def _prompt_prefix(self) -> str:
-        """Normal prefix, or the armed-rewind variant (⑂N …)."""
+        """Normal prefix, or armed-branch variants (⑂N ⑇model …)."""
+        marks = []
         if self._rewind_target is not None:
-            return f"⑂{self._rewind_target} {self._cfg.tui.prompt_prefix}"
+            marks.append(f"⑂{self._rewind_target}")
+        if self._staged_swap is not None:
+            marks.append(f"⑇{self._staged_swap[1].model}")
+        if marks:
+            return f"{' '.join(marks)} {self._cfg.tui.prompt_prefix}"
         return self._cfg.tui.prompt_prefix
 
     # ── on_event hook (real-time rendering) ────────────────────────────────
@@ -466,7 +489,8 @@ class TUIApp:
             self._console.print(render.render_help())
             return False
         if cmd == "/clear":
-            self._rewind_target = None  # a cleared conversation has no turns to branch at
+            # a cleared conversation has no turns to branch at
+            self._drop_branch_intent("cleared conversation")
             self._handle_clear()
             return False
         if cmd == "/sessions":
@@ -479,7 +503,7 @@ class TUIApp:
             self._handle_rewind(text)
             return False
         if cmd == "/retry":
-            self._handle_retry()
+            self._handle_retry(text)
             return False
         if cmd == "/model":
             self._handle_model(text)
@@ -491,6 +515,7 @@ class TUIApp:
 
     def _handle_rewind(self, text: str) -> None:
         """`/rewind` — print the turn map. `/rewind N` — arm a branch at N.
+        `/rewind N prov/model` — arm the branch AND stage a model swap (0028).
 
         Arming is UI-only: nothing is created until the user submits a
         prompt (branch-on-submit). Empty input at the armed prompt cancels.
@@ -522,6 +547,14 @@ class TUIApp:
                 self._console.print("[arc.dim]rewind cancelled — still at the tip[/arc.dim]")
             return
 
+        # Optional model arg — resolve (fail-fast provider build) before
+        # touching any state so a bad model aborts the whole command.
+        staged = None
+        if len(parts) >= 3:
+            staged = self._resolve_model_arg(parts[2])
+            if staged is None:
+                return
+
         try:
             n = int(parts[1])
         except ValueError:
@@ -536,6 +569,8 @@ class TUIApp:
             )
             n = total
 
+        if staged is not None:
+            self._staged_swap = staged
         self._arm_rewind(n, total)
 
     def _run_turn_walker(self, turns: list) -> int | None:
@@ -562,19 +597,50 @@ class TUIApp:
 
     def _arm_rewind(self, n: int, total: int) -> None:
         self._rewind_target = n
+        on = ""
+        if self._staged_swap is not None:
+            pcfg = self._staged_swap[1]
+            on = f" on [arc.info]{pcfg.name}/{pcfg.model}[/arc.info]"
         self._console.print(
             f"[arc.brand]⑂[/arc.brand] rewound to turn {n}/{total} — "
-            f"next prompt branches there  [arc.dim](empty input cancels)[/arc.dim]"
+            f"next prompt branches there{on}  [arc.dim](empty input cancels)[/arc.dim]"
         )
 
-    def _handle_retry(self) -> None:
-        """`/retry` — rewind one turn and re-ask the same prompt verbatim."""
+    def _drop_branch_intent(self, where: str) -> None:
+        """Drop any armed rewind + staged swap, noting what was dropped.
+
+        The pair is one intent — half-applying it (swap without the rewind)
+        is the 0028 bug this exists to prevent."""
+        dropped = []
+        if self._rewind_target is not None:
+            dropped.append(f"rewind@{self._rewind_target}")
+        if self._staged_swap is not None:
+            pcfg = self._staged_swap[1]
+            dropped.append(f"staged swap {pcfg.name}/{pcfg.model}")
+        self._rewind_target = None
+        self._staged_swap = None
+        if dropped:
+            self._console.print(
+                f"[arc.dim]{' + '.join(dropped)} dropped — {where}[/arc.dim]"
+            )
+
+    def _handle_retry(self, text: str) -> None:
+        """`/retry` — rewind one turn and re-ask the same prompt verbatim.
+        `/retry prov/model` — same, on a different model (0028). A staged
+        swap (from a prior /model) is consumed if no arg is given.
+        """
         if self._paths is None:
             self._console.print(
                 "[arc.dim]/retry unavailable — session has no home paths "
                 "(headless/test wiring)[/arc.dim]"
             )
             return
+        parts = text.split()
+        staged = self._staged_swap
+        if len(parts) >= 2:
+            staged = self._resolve_model_arg(parts[1])
+            if staged is None:
+                return  # bad model aborts; armed/staged state untouched
         from arc.resume import count_completed_turns
 
         source_dir = self._paths.sessions_dir / self._session.session_id
@@ -589,22 +655,80 @@ class TUIApp:
             return
 
         self._rewind_target = None
-        if self._rebuild_session(total - 1, retry_of_turn=total):
+        self._staged_swap = None
+        provider, pcfg = staged if staged is not None else (None, None)
+        if self._rebuild_session(total - 1, retry_of_turn=total,
+                                 provider=provider, provider_cfg=pcfg):
             self._run_one_turn(last_input)
 
-    def _handle_model(self, text: str) -> None:
-        """`/model` — show current provider/model. `/model X` — continue this
-        conversation on model X (same provider) or `/model prov/X` to switch
-        providers. Session-scoped: config.yml is not touched.
+    def _resolve_model_arg(self, arg: str):
+        """Resolve `model` / `provider/model` to a constructed
+        `(provider, ProviderConfig)` pair, or None after printing the error.
+
+        Fail-fast: the provider is built HERE (bad name / missing API key
+        aborts before any state is touched) and the instance is held until
+        submit — providers carry no session state, so holding one across the
+        prompt loop is safe (0026 rebuild notes).
         """
         from dataclasses import replace
 
         cur = self._cfg.provider
+        if "/" in arg:
+            pname, _, model = arg.partition("/")
+        else:
+            pname, model = cur.name, arg
+        if not model:
+            self._console.print("[arc.error]missing model name[/arc.error]")
+            return None
+
+        if pname == cur.name:
+            new_pcfg = replace(cur, model=model)
+        else:
+            from arc.setup.picker import _PROVIDER_DEFAULTS
+            d = _PROVIDER_DEFAULTS.get(pname)
+            if d is None:
+                self._console.print(
+                    f"[arc.error]unknown provider {pname!r} "
+                    f"(known: {', '.join(sorted(_PROVIDER_DEFAULTS))})[/arc.error]"
+                )
+                return None
+            new_pcfg = replace(
+                cur, name=pname, model=model,
+                api_key_env=d["api_key_env"], base_url=d["base_url"],
+            )
+
+        try:
+            from arc.providers import build as build_provider
+            new_provider = build_provider(new_pcfg)
+        except Exception as exc:
+            self._console.print(
+                f"[arc.error]could not construct {new_pcfg.name}/"
+                f"{new_pcfg.model}: {exc} — session unchanged[/arc.error]"
+            )
+            return None
+        return (new_provider, new_pcfg)
+
+    def _handle_model(self, text: str) -> None:
+        """`/model` — show current provider/model (+ any staged swap).
+        `/model X` / `/model prov/X` — STAGE a swap: the next prompt branches
+        (at the armed rewind target, else the tip) and continues on X.
+        Branch-on-submit like /rewind (0028) — an abandoned stage creates
+        nothing. Session-scoped: config.yml is not touched.
+        """
+        cur = self._cfg.provider
         parts = text.split()
         if len(parts) == 1:
             from arc.setup.picker import _PROVIDER_DEFAULTS
+            staged_line = ""
+            if self._staged_swap is not None:
+                pcfg = self._staged_swap[1]
+                staged_line = (
+                    f"staged:  [arc.info]{pcfg.name}/{pcfg.model}[/arc.info] "
+                    f"[arc.dim](next prompt)[/arc.dim]\n"
+                )
             self._console.print(
                 f"current: [arc.info]{cur.name}/{cur.model}[/arc.info]\n"
+                + staged_line +
                 f"[arc.dim]usage: /model <model>  (same provider)   "
                 f"/model <provider>/<model>\n"
                 f"providers: {', '.join(sorted(_PROVIDER_DEFAULTS))}[/arc.dim]"
@@ -617,58 +741,40 @@ class TUIApp:
             )
             return
 
-        arg = parts[1]
-        if "/" in arg:
-            pname, _, model = arg.partition("/")
-        else:
-            pname, model = cur.name, arg
-        if not model:
-            self._console.print("[arc.error]/model: missing model name[/arc.error]")
+        resolved = self._resolve_model_arg(parts[1])
+        if resolved is None:
             return
-
-        if pname == cur.name:
-            new_pcfg = replace(cur, model=model)
-        else:
-            from arc.setup.picker import _PROVIDER_DEFAULTS
-            d = _PROVIDER_DEFAULTS.get(pname)
-            if d is None:
-                self._console.print(
-                    f"[arc.error]/model: unknown provider {pname!r} "
-                    f"(known: {', '.join(sorted(_PROVIDER_DEFAULTS))})[/arc.error]"
-                )
-                return
-            new_pcfg = replace(
-                cur, name=pname, model=model,
-                api_key_env=d["api_key_env"], base_url=d["base_url"],
-            )
+        _, new_pcfg = resolved
 
         if new_pcfg.name == cur.name and new_pcfg.model == cur.model:
-            self._console.print(f"[arc.dim]already on {cur.name}/{cur.model}[/arc.dim]")
+            if self._staged_swap is not None:
+                # restaging the current model = unstage (the only way to back
+                # out of a swap without also cancelling an armed rewind)
+                self._staged_swap = None
+                self._console.print(
+                    f"[arc.dim]staged swap cleared — staying on "
+                    f"{cur.name}/{cur.model}[/arc.dim]"
+                )
+            else:
+                self._console.print(f"[arc.dim]already on {cur.name}/{cur.model}[/arc.dim]")
             return
 
-        # Construct the new provider BEFORE touching the running session so a
-        # bad name / missing API key aborts cleanly with the session intact.
-        try:
-            from arc.providers import build as build_provider
-            new_provider = build_provider(new_pcfg)
-        except Exception as exc:
-            self._console.print(
-                f"[arc.error]/model: could not construct {new_pcfg.name}/"
-                f"{new_pcfg.model}: {exc} — session unchanged[/arc.error]"
-            )
-            return
+        self._staged_swap = resolved
+        at = (f"branches at turn {self._rewind_target} on"
+              if self._rewind_target is not None else "continues on")
+        self._console.print(
+            f"[arc.brand]⑇[/arc.brand] staged: next prompt {at} "
+            f"[arc.info]{new_pcfg.name}/{new_pcfg.model}[/arc.info]  "
+            f"[arc.dim](empty input cancels)[/arc.dim]"
+        )
 
-        from arc.resume import count_completed_turns
-        total = count_completed_turns(
-            self._paths.sessions_dir / self._session.session_id)
-        self._rewind_target = None
-        self._rebuild_session(total, provider=new_provider, provider_cfg=new_pcfg)
-
-    def _rebuild_session(self, max_turns: int, *, retry_of_turn: int | None = None,
+    def _rebuild_session(self, max_turns: int | None, *,
+                         retry_of_turn: int | None = None,
                          provider=None, provider_cfg=None) -> bool:
         """The 0026 core primitive: end the current session, start a new one
-        seeded with the first `max_turns` turns of its recording, stamp
-        lineage. The TUI process (and this app instance) keep running.
+        seeded with the first `max_turns` turns of its recording (None = the
+        tip, 0028), stamp lineage. The TUI process (and this app instance)
+        keep running.
         """
         if self._paths is None:
             self._console.print("[arc.error]branch unavailable — no home paths[/arc.error]")
@@ -693,7 +799,8 @@ class TUIApp:
         # truncate from: the recorder appends per event, and a tab between
         # turns is complete through its last turn.ended — the same
         # between-turns invariant pause relies on.
-        n = max(0, min(max_turns, count_completed_turns(source_dir)))
+        total = count_completed_turns(source_dir)
+        n = total if max_turns is None else max(0, min(max_turns, total))
         try:
             own_messages = messages_from_session(source_dir, max_turns=n)
         except FileNotFoundError:
@@ -857,7 +964,7 @@ class TUIApp:
         if i == self._focus:
             self._console.print("[arc.dim]already on that tab[/arc.dim]")
             return
-        self._rewind_target = None  # an armed rewind is tab-local intent
+        self._drop_branch_intent("branch intent is tab-local")
         self._focus = i
         self._console.print(
             f"[arc.dim]── tab {i + 1}:[/arc.dim] "
@@ -1198,6 +1305,12 @@ class TUIApp:
         # armed rewind target (0026)
         if self._rewind_target is not None:
             yield ("class:toolbar.turn", f"⑂ branch@{self._rewind_target} ")
+            yield ("class:toolbar.sep", "· ")
+
+        # staged model swap (0028)
+        if self._staged_swap is not None:
+            pcfg = self._staged_swap[1]
+            yield ("class:toolbar.turn", f"⑇ {pcfg.name}/{pcfg.model} ")
             yield ("class:toolbar.sep", "· ")
 
         # tab strip (0026 phase d) — only once a branch opened a second tab
