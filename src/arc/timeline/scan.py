@@ -89,6 +89,10 @@ def _apply_lineage(node: SessionNode, meta: dict, session_dir: Path) -> None:
     node.branched_at_turn = meta.get("branched_at_turn")
     node.retry_of_turn = meta.get("retry_of_turn")
     node.provider_override = meta.get("provider_override")
+    node.dispatched_from = meta.get("dispatched_from")
+    node.batch_id = meta.get("batch_id")
+    node.batch_index = meta.get("batch_index")
+    node.spec_name = meta.get("spec_name")
 
     # Fallback: meta lacks branch lineage but the event has it.
     if node.resumed_from is None:
@@ -99,13 +103,27 @@ def _apply_lineage(node: SessionNode, meta: dict, session_dir: Path) -> None:
             if ev.get("retry_of_turn") is not None:
                 node.retry_of_turn = ev.get("retry_of_turn")
 
+    # Fallback: sub-agent child hard-killed before its meta stamp landed —
+    # the session.dispatched event is the durable record (0029).
+    if node.dispatched_from is None:
+        ev = _find_event(session_dir, EventType.SESSION_DISPATCHED)
+        if ev is not None:
+            node.dispatched_from = ev.get("parent_session_id")
+            node.batch_id = ev.get("batch_id")
+            node.batch_index = ev.get("batch_index")
+            node.spec_name = ev.get("spec_name")
+    if node.dispatched_from is not None:
+        node.is_subagent = True
+
 
 def _derive_edges(nodes: dict[str, SessionNode]) -> list[Edge]:
     """One edge per lineage relationship. A session has at most one parent
     stamp in practice; if several are set, replay/rerun win over resume."""
     edges: list[Edge] = []
     for node in nodes.values():
-        if node.replay_of:
+        if node.dispatched_from:
+            edges.append(Edge(node.dispatched_from, node.sid, "dispatch", None))
+        elif node.replay_of:
             edges.append(Edge(node.replay_of, node.sid, "replay", None))
         elif node.rerun_of:
             edges.append(Edge(node.rerun_of, node.sid, "rerun", None))
@@ -127,18 +145,22 @@ def _mark_orphans(nodes: dict[str, SessionNode], edges: list[Edge]) -> None:
 
 
 def _find_branch_event(session_dir: Path) -> dict | None:
+    return _find_event(session_dir, EventType.SESSION_BRANCHED)
+
+
+def _find_event(session_dir: Path, event_type: str) -> dict | None:
     events_path = session_dir / "events.jsonl"
     if not events_path.is_file():
         return None
     for line in events_path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
-        if not line or EventType.SESSION_BRANCHED not in line:
+        if not line or event_type not in line:
             continue
         try:
             e = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if e.get("type") == EventType.SESSION_BRANCHED:
+        if e.get("type") == event_type:
             return e.get("payload", {})
     return None
 

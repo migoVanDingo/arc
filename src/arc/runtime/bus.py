@@ -14,6 +14,7 @@ Per design §5:
 """
 from __future__ import annotations
 
+import threading
 import traceback
 from collections import defaultdict
 from typing import Any
@@ -239,6 +240,13 @@ class EventBus:
         registry.bind_bus(self)
         # Stable session context for on_event hooks (set when session starts)
         self._session_ctx: Any = None
+        # 0029: parallel sub-agent dispatch bridges child progress onto the
+        # PARENT's bus from worker threads. The lock is held across the full
+        # observer fire so the recorder's file append, log_writer, TUI, and
+        # the registry's failure/quarantine bookkeeping all stay serial.
+        # RLock: a failing non-on_event hook re-emits plugin.hook.failed
+        # through this same bus.
+        self._emit_lock = threading.RLock()
 
     def set_session_context(self, session_ctx: Any) -> None:
         """Called once at session start so on_event plugins know their context."""
@@ -248,5 +256,7 @@ class EventBus:
         """Emit an event to all on_event subscribers.
 
         Always succeeds — plugin failures are caught by the registry.
+        Thread-safe: one event fans out to all subscribers atomically.
         """
-        self._registry.fire_observer("on_event", ctx=self._session_ctx, event=event)
+        with self._emit_lock:
+            self._registry.fire_observer("on_event", ctx=self._session_ctx, event=event)

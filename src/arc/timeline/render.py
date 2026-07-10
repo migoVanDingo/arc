@@ -75,6 +75,7 @@ svg { display:block; }
 .edge.resume { stroke:var(--ink-faint); stroke-dasharray:4 3; }
 .edge.replay { stroke:var(--warn); stroke-dasharray:2 3; opacity:.7; }
 .edge.rerun  { stroke:var(--violet); stroke-dasharray:2 3; opacity:.7; }
+.edge.dispatch { stroke:var(--ok); }
 .dim { opacity:.18; }
 .panel { width:0; border-left:1px solid var(--line); background:var(--panel);
   overflow:auto; transition:width .16s ease; }
@@ -116,6 +117,7 @@ svg { display:block; }
 .legend .resume::before { color:var(--ink-faint); }
 .legend .replay::before { color:var(--warn); }
 .legend .rerun::before  { color:var(--violet); }
+.legend .dispatch::before { color:var(--ok); }
 .empty-state { padding:60px; color:var(--ink-faint); font-family:var(--mono); }
 @media (prefers-reduced-motion:reduce){ *{transition:none!important;} }
 """
@@ -188,7 +190,11 @@ rows.forEach(n => {
   // ⑇ badge: same-prompt/different-model siblings (0028) are otherwise
   // indistinguishable in the tree — the swap only shows on click.
   const swap = n.provider_override ? " ⑇" + shortModel(n.provider_override.model||"") : "";
-  label.textContent = (n.parent_missing ? "⚠ " : "") + shortSid(n.sid) + swap;
+  // Sub-agent child lanes label by spec (0029): ↳spec#i beats a bare sid.
+  const specTag = n.dispatched_from
+    ? "↳" + (n.spec_name||"subagent") + (n.batch_index!=null ? "#"+n.batch_index : "") + " "
+    : "";
+  label.textContent = (n.parent_missing ? "⚠ " : "") + specTag + shortSid(n.sid) + swap;
 
   const cols = Math.max(1, n.turn_count);
   for (let i=0; i<cols; i++) {
@@ -242,6 +248,9 @@ function describeLineage(n){
     r += `<span class="k">${k}</span><span class="v">${n.branched_at_turn??shortSid(n.resumed_from)}</span>`; }
   if (n.replay_of) r += `<span class="k">replay of</span><span class="v">${shortSid(n.replay_of)}</span>`;
   if (n.rerun_of) r += `<span class="k">rerun of</span><span class="v">${shortSid(n.rerun_of)}</span>`;
+  if (n.dispatched_from) { r += `<span class="k">dispatched by</span><span class="v">${shortSid(n.dispatched_from)}</span>`;
+    if (n.spec_name) r += `<span class="k">spec</span><span class="v">${esc(n.spec_name)}</span>`;
+    if (n.batch_id) r += `<span class="k">batch</span><span class="v">${shortSid(n.batch_id)} #${n.batch_index}</span>`; }
   if (n.provider_override) r += `<span class="k">model swap</span><span class="v">${esc(n.provider_override.model||"")}</span>`;
   if (n.parent_missing) r += `<span class="k">parent</span><span class="v" style="color:var(--warn)">missing</span>`;
   return r;
@@ -274,7 +283,8 @@ def render_timeline_html(forest: Forest, *, title: str = "arc timeline") -> str:
     tok = sum(n.input_tokens + n.output_tokens for n in forest.nodes)
     empty = "" if forest.nodes else '<div class="empty-state">no sessions recorded yet.</div>'
     legend = "".join(
-        f'<span class="{k}">{k}</span>' for k in ("branch", "retry", "resume", "replay", "rerun")
+        f'<span class="{k}">{k}</span>'
+        for k in ("branch", "retry", "resume", "replay", "rerun", "dispatch")
     )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">

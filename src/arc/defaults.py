@@ -271,6 +271,18 @@ plugins:
 #       tools: []
 subagents: {}
 
+# ── Sub-agent batch dispatch (0029) ─────────────────────────────────────────
+# Global knobs for parallel fan-out (`tasks: []` on a subagent_* tool).
+# Chunks run on a bounded thread pool; results join index-ordered with
+# per-chunk status. Fan-out is for READ/ANALYZE tasks — parallel children
+# share the workspace, so don't parallelize writes.
+subagent_dispatch:
+  max_parallel: 3           # pool width per batch (children share one API key)
+  stagger_ms: 250           # de-sync worker starts (rate-limit herd protection)
+  batch_timeout_s: 0        # whole-batch deadline, cooperative (0 = off)
+  batch_max_cost_usd: 0.0   # batch cost budget, checked at chunk start (0 = off)
+  record_children: true     # children record their own session dirs + lineage
+
 # ── TUI ─────────────────────────────────────────────────────────────────────
 tui:
   enabled: true                     # false = headless CLI mode (also used by replay)

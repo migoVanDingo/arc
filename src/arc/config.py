@@ -19,7 +19,6 @@ from typing import Any
 
 import yaml
 
-
 # ── Exceptions ──────────────────────────────────────────────────────────────
 
 class ConfigError(Exception):
@@ -144,6 +143,20 @@ class SubAgentsConfig:
 
 
 @dataclass(frozen=True)
+class SubAgentDispatchConfig:
+    """Parsed `subagent_dispatch:` block (0029) — global batch-dispatch knobs.
+
+    Deliberately NOT inside `subagents:` — that block is strictly a
+    spec_name -> fields mapping and a scalar key would fail its parser.
+    """
+    max_parallel: int = 3
+    stagger_ms: int = 250
+    batch_timeout_s: float = 0.0       # 0 = off; cooperative deadline
+    batch_max_cost_usd: float = 0.0    # 0 = off; checked at chunk start
+    record_children: bool = True
+
+
+@dataclass(frozen=True)
 class Config:
     """Resolved, validated config. Frozen — nothing mutates after load."""
     runtime: RuntimeConfig
@@ -156,12 +169,17 @@ class Config:
     # Sub-agents (0020). Optional with empty default so older callers
     # (tests, programmatic Config construction) don't have to thread it.
     subagents: SubAgentsConfig = field(default_factory=lambda: SubAgentsConfig(entries=[]))
+    # Batch dispatch (0029). Optional with defaults for the same reason.
+    subagent_dispatch: SubAgentDispatchConfig = field(
+        default_factory=SubAgentDispatchConfig)
 
 
 # ── Loader ──────────────────────────────────────────────────────────────────
 
-# `subagents` is optional — older configs without the block keep loading.
-KNOWN_TOP_LEVEL = {"runtime", "provider", "tools", "plugins", "subagents", "tui", "bootstrap"}
+# `subagents` and `subagent_dispatch` are optional — older configs without
+# the blocks keep loading.
+KNOWN_TOP_LEVEL = {"runtime", "provider", "tools", "plugins", "subagents",
+                   "subagent_dispatch", "tui", "bootstrap"}
 _REQUIRED_TOP_LEVEL = {"runtime", "provider", "tools", "plugins", "tui", "bootstrap"}
 
 
@@ -209,6 +227,7 @@ def load(path: Path) -> Config:
             tools=_parse_tools(raw["tools"]),
             plugins=_parse_plugins(raw["plugins"]),
             subagents=_parse_subagents(raw.get("subagents")),
+            subagent_dispatch=_parse_subagent_dispatch(raw.get("subagent_dispatch")),
             tui=_parse_tui(raw["tui"]),
             bootstrap=_parse_bootstrap(raw["bootstrap"]),
             source_path=path,
@@ -338,6 +357,22 @@ def _parse_subagents(d: dict | None) -> SubAgentsConfig:
             fields=fields,
         ))
     return SubAgentsConfig(entries=entries)
+
+
+def _parse_subagent_dispatch(d: dict | None) -> SubAgentDispatchConfig:
+    """Parse the optional `subagent_dispatch:` block. Every key
+    defaults-on-missing so older configs keep loading."""
+    if d is None:
+        return SubAgentDispatchConfig()
+    if not isinstance(d, dict):
+        raise ValueError("subagent_dispatch must be a mapping")
+    return SubAgentDispatchConfig(
+        max_parallel=int(d.get("max_parallel", 3)),
+        stagger_ms=int(d.get("stagger_ms", 250)),
+        batch_timeout_s=float(d.get("batch_timeout_s", 0.0)),
+        batch_max_cost_usd=float(d.get("batch_max_cost_usd", 0.0)),
+        record_children=bool(d.get("record_children", True)),
+    )
 
 
 def _parse_tui(d: dict) -> TUIConfig:

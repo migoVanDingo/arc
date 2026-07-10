@@ -18,28 +18,34 @@ queries each events.jsonl separately.
 """
 from __future__ import annotations
 
+import contextvars
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from arc.config import Config, ProviderConfig, RetryConfig, RuntimeConfig
+from arc.config import (
+    Config,
+    ProviderConfig,
+    RuntimeConfig,
+    SubAgentDispatchConfig,
+)
 from arc.runtime.bus import EventBus, HookRegistry
 from arc.runtime.events import EventType, RuntimeEvent, Severity
 from arc.runtime.hooks import Cancelled
-from arc.runtime.ids import new_session_id
+from arc.runtime.ids import new_batch_id, new_session_id
 from arc.runtime.scope import scoped
 from arc.runtime.subagents.errors import (
     SubAgentError,
-    SubAgentTimeoutError,
 )
 from arc.runtime.subagents.guards import DispatchGuard, classify_error
 from arc.runtime.subagents.registry import SubAgentRegistry
-from arc.runtime.subagents.result import SubAgentResult
+from arc.runtime.subagents.result import BatchResult, SubAgentResult
 from arc.runtime.subagents.spec import SubAgentSpec
 from arc.runtime.subagents.tripwire import inside_subagent, subagent_scope
 from arc.tools.base import ToolRegistry
-
 
 # Default API key env vars per provider — used when spec doesn't override.
 _DEFAULT_API_KEY_ENV = {
@@ -69,6 +75,53 @@ _BACKOFF_SCHEDULE = (0.5, 2.0, 8.0)
 # are enforced; curl / file writes / cos tools stay available.
 
 
+@dataclass
+class _BatchContext:
+    """Shared state for one dispatch_many fan-out (0029).
+
+    Lives for the duration of the batch; each chunk's _dispatch_once
+    registers its cancel flag here so batch-level cancellation (deadline,
+    cost budget, Ctrl+C via the global cancel registry) reaches running
+    children.
+    """
+    batch_id: str
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    cancel_reason: str = "batch cancelled"
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+    _chunk_flags: set = field(default_factory=set)
+    _cost_usd: float = 0.0
+
+    def register_chunk_flag(self, flag: threading.Event) -> None:
+        with self._lock:
+            self._chunk_flags.add(flag)
+        if self.cancel_event.is_set():
+            flag.set()
+
+    def unregister_chunk_flag(self, flag: threading.Event) -> None:
+        with self._lock:
+            self._chunk_flags.discard(flag)
+
+    def cancel(self, reason: str) -> None:
+        """Idempotent: first reason wins (it's the one reported)."""
+        with self._lock:
+            if not self.cancel_event.is_set():
+                self.cancel_reason = reason
+            flags = list(self._chunk_flags)
+        self.cancel_event.set()
+        for f in flags:
+            f.set()
+
+    def add_cost(self, cost_usd: float) -> float:
+        with self._lock:
+            self._cost_usd += cost_usd
+            return self._cost_usd
+
+    @property
+    def cost_usd(self) -> float:
+        with self._lock:
+            return self._cost_usd
+
+
 class SubAgentRunner:
     """One per parent session. Owns guard state."""
 
@@ -80,14 +133,18 @@ class SubAgentRunner:
         parent_tools: ToolRegistry,
         parent_config: Config,
         arc_home: Path,
-        sessions_dir: Path,
+        sessions_dir: Path | None,
+        dispatch_config: SubAgentDispatchConfig | None = None,
     ) -> None:
         self._registry = registry
         self._parent_bus = parent_bus
         self._parent_tools = parent_tools
         self._parent_config = parent_config
         self._arc_home = arc_home
+        # Real ARC_HOME/sessions dir when the parent has a recorder (child
+        # sessions record beside it); None disables child recording.
         self._sessions_dir = sessions_dir
+        self._dispatch_cfg = dispatch_config or SubAgentDispatchConfig()
         self._guard = DispatchGuard()
 
     @property
@@ -156,6 +213,208 @@ class SubAgentRunner:
                 )
             self._guard.record_attempt(spec_name)
 
+        return self._dispatch_with_retries(
+            spec=spec,
+            task=task,
+            context_bundle=context_bundle,
+            parent_session_id=parent_session_id,
+            parent_turn_id=parent_turn_id,
+        )
+
+    # ── Batch dispatch (0029) ──────────────────────────────────────────────
+
+    def dispatch_many(
+        self,
+        spec_name: str,
+        tasks: list[str],
+        *,
+        context_bundle: str | None = None,
+        parent_session_id: str,
+        parent_turn_id: str | None = None,
+    ) -> BatchResult:
+        """Scatter-gather fan-out: run `tasks` chunks on a bounded pool.
+
+        Always settles — the BatchResult is index-ordered with per-chunk
+        status; partial failure is data, never an exception. Quota is
+        reserved atomically upfront (oversized batches clamp); budgets and
+        cancellation are cooperative (see design 0029 D4).
+        """
+        from arc.runtime.subagents import cancel as _cancel
+        from arc.runtime.subagents.errors import SubAgentRecursionError
+
+        if inside_subagent():
+            raise SubAgentRecursionError(
+                f"sub-agent {spec_name!r} attempted a batch dispatch from "
+                f"inside another sub-agent"
+            )
+
+        spec = self._registry.get(spec_name)
+        cfg = self._dispatch_cfg
+        wall_start = time.monotonic()
+        batch_id = new_batch_id()
+        n_tasks = len(tasks)
+
+        reservation = self._guard.reserve(
+            spec_name, n_tasks,
+            max_dispatches=spec.max_dispatches_per_session,
+            max_consecutive_failures=spec.max_consecutive_failures,
+        )
+        if reservation.fired_event_type:
+            self._parent_bus.emit(RuntimeEvent(
+                type=reservation.fired_event_type,
+                stage="SubAgentRunner",
+                severity=Severity.WARN,
+                payload={
+                    "spec_name": spec_name,
+                    "cap": spec.max_dispatches_per_session,
+                    "denied_task_chars": sum(len(t) for t in tasks),
+                },
+            ))
+        granted = reservation.granted
+        if granted == 0:
+            return BatchResult(
+                batch_id=batch_id, results=[], n_tasks=n_tasks, granted=0,
+                denied_reason=reservation.denied_reason,
+                total_cost_usd=0.0, wallclock_s=time.monotonic() - wall_start,
+            )
+
+        max_workers = max(1, min(cfg.max_parallel, granted))
+        self._parent_bus.emit(RuntimeEvent(
+            type=EventType.SUBAGENT_BATCH_STARTED,
+            stage="SubAgentRunner",
+            payload={
+                "spec_name": spec_name,
+                "batch_id": batch_id,
+                "n_tasks": n_tasks,
+                "n_clamped": n_tasks - granted,
+                "max_parallel": max_workers,
+                "parent_turn": parent_turn_id,
+            },
+        ))
+
+        batch = _BatchContext(batch_id=batch_id)
+        # Register the batch cancel event in the global cancel registry so
+        # Ctrl+C stage 1 stops queued chunks too, not only in-flight ones
+        # (in-flight chunk flags are individually registered as always).
+        _cancel.register(batch.cancel_event)
+
+        stagger_s = max(0, cfg.stagger_ms) / 1000.0
+
+        def _cancelled_result(reason: str) -> SubAgentResult:
+            return SubAgentResult(
+                status="cancelled", output="", error_message=reason,
+                child_session_id="", cost_usd=0.0, turns=0, tool_calls=0,
+                wallclock_s=0.0,
+            )
+
+        def _worker(index: int, task: str) -> SubAgentResult:
+            # De-sync the first wave's request phases (thundering herd).
+            if index < max_workers and stagger_s:
+                time.sleep(index * stagger_s)
+            if batch.cancel_event.is_set():
+                return _cancelled_result(batch.cancel_reason)
+            if cfg.batch_max_cost_usd > 0 and batch.cost_usd >= cfg.batch_max_cost_usd:
+                # Chunk-start check only; up to max_parallel in-flight chunks
+                # can overshoot (documented bound, design 0029 D4).
+                return _cancelled_result(
+                    f"batch cost budget reached "
+                    f"(${batch.cost_usd:.4f} >= ${cfg.batch_max_cost_usd:.4f})"
+                )
+            result = self._dispatch_with_retries(
+                spec=spec, task=task, context_bundle=context_bundle,
+                parent_session_id=parent_session_id,
+                parent_turn_id=parent_turn_id,
+                batch_ctx=batch, batch_index=index,
+            )
+            batch.add_cost(result.cost_usd)
+            return result
+
+        def _safe_worker(index: int, task: str) -> SubAgentResult:
+            # The join must always settle: a bug in a worker becomes an
+            # error result, never a lost future.
+            try:
+                return _worker(index, task)
+            except Exception as exc:  # noqa: BLE001
+                return SubAgentResult(
+                    status="error", output="",
+                    error_message=f"{type(exc).__name__}: {exc}",
+                    child_session_id="", cost_usd=0.0, turns=0,
+                    tool_calls=0, wallclock_s=0.0,
+                )
+
+        deadline_timer: threading.Timer | None = None
+        if cfg.batch_timeout_s > 0:
+            deadline_timer = threading.Timer(
+                cfg.batch_timeout_s,
+                lambda: batch.cancel(
+                    f"batch deadline reached ({cfg.batch_timeout_s:.0f}s)"),
+            )
+            deadline_timer.daemon = True
+            deadline_timer.start()
+
+        results: list[SubAgentResult] = [
+            _cancelled_result(
+                f"clamped: quota allowed {granted} of {n_tasks} chunks")
+            for _ in range(n_tasks)
+        ]
+        try:
+            with ThreadPoolExecutor(
+                max_workers=max_workers,
+                thread_name_prefix=f"arc-batch-{spec_name}",
+            ) as pool:
+                futures = {}
+                for i, task in enumerate(tasks[:granted]):
+                    # Fresh context copy per chunk: propagates session/turn/
+                    # scope AND parent_event_id onto the worker thread so
+                    # per-child events parent to the subagent_* tool call
+                    # exactly as in serial dispatch. (A Context can only be
+                    # entered by one thread at a time — hence per-chunk.)
+                    ctx = contextvars.copy_context()
+                    futures[pool.submit(ctx.run, _safe_worker, i, task)] = i
+                for fut, i in futures.items():
+                    results[i] = fut.result()
+        finally:
+            if deadline_timer is not None:
+                deadline_timer.cancel()
+            _cancel.unregister(batch.cancel_event)
+
+        wallclock = time.monotonic() - wall_start
+        batch_result = BatchResult(
+            batch_id=batch_id, results=results, n_tasks=n_tasks,
+            granted=granted, denied_reason=None,
+            total_cost_usd=batch.cost_usd, wallclock_s=wallclock,
+        )
+        counts = batch_result.counts()
+        self._parent_bus.emit(RuntimeEvent(
+            type=EventType.SUBAGENT_BATCH_SETTLED,
+            stage="SubAgentRunner",
+            payload={
+                "spec_name": spec_name,
+                "batch_id": batch_id,
+                **counts,
+                "n_clamped": batch_result.n_clamped,
+                "wallclock_s": wallclock,
+                "total_cost_usd": batch.cost_usd,
+            },
+        ))
+        return batch_result
+
+    def _dispatch_with_retries(
+        self,
+        *,
+        spec: SubAgentSpec,
+        task: str,
+        context_bundle: str | None,
+        parent_session_id: str,
+        parent_turn_id: str | None,
+        batch_ctx: _BatchContext | None = None,
+        batch_index: int | None = None,
+    ) -> SubAgentResult:
+        """The transient-retry loop + guard outcome bookkeeping around
+        _dispatch_once. Quota must already be acquired/reserved by the
+        caller — this never touches the dispatch counter."""
+        spec_name = spec.name
+
         # ── Transient-retry loop ────────────────────────────────────────
         retries_attempted = 0
         last_error: BaseException | None = None
@@ -168,6 +427,8 @@ class SubAgentRunner:
                     parent_session_id=parent_session_id,
                     parent_turn_id=parent_turn_id,
                     retries_so_far=retries_attempted,
+                    batch_ctx=batch_ctx,
+                    batch_index=batch_index,
                 )
                 # Update guard based on outcome status. Don't re-trip if
                 # already tripped.
@@ -249,6 +510,8 @@ class SubAgentRunner:
         parent_session_id: str,
         parent_turn_id: str | None,
         retries_so_far: int,
+        batch_ctx: _BatchContext | None = None,
+        batch_index: int | None = None,
     ) -> SubAgentResult:
         """One dispatch attempt. Raises _TransientError for retryable failures.
 
@@ -257,6 +520,11 @@ class SubAgentRunner:
         """
         child_session_id = new_session_id()
         wall_start = time.monotonic()
+        # Batch labels ride every parent-side event for this chunk (0029).
+        batch_fields: dict[str, Any] = {}
+        if batch_ctx is not None:
+            batch_fields = {"batch_id": batch_ctx.batch_id,
+                            "batch_index": batch_index}
 
         # Resolve the child's tool list from the spec's allowlist intersected
         # with the parent's registry. Missing tools are a hard error.
@@ -278,6 +546,7 @@ class SubAgentRunner:
                 "parent_turn": parent_turn_id,
                 "task_chars": len(task),
                 "retry_attempt": retries_so_far,
+                **batch_fields,
             },
         ))
 
@@ -339,6 +608,7 @@ class SubAgentRunner:
         parent_bus_ref = self._parent_bus
         spec_name_ref = spec.name
         child_sid_ref = child_session_id
+        batch_fields_ref = batch_fields
 
         class _ChildObserver:
             name = "_subagent_runner_observer"
@@ -352,15 +622,16 @@ class SubAgentRunner:
 
             def on_event(self, ctx, event: RuntimeEvent) -> None:
                 self._metrics.on_event(ctx, event)
-                _bridge_progress(event, parent_bus_ref, spec_name_ref, child_sid_ref)
+                _bridge_progress(event, parent_bus_ref, spec_name_ref,
+                                 child_sid_ref, batch_fields_ref)
 
         # Lazy-load PricingTable so cost lookup on subagent.returned shows
         # real numbers instead of a 0.0 placeholder. Failures (no network,
         # no cache) leave cost at 0.0 — same as max_cost's behavior.
         pricing_table = None
         try:
-            from arc.tui.pricing import PricingTable
             from arc.bootstrap import paths_for
+            from arc.tui.pricing import PricingTable
             cache_path = paths_for(self._arc_home).home / "pricing_cache.json"
             pricing_table = PricingTable(cache_path=cache_path)
         except Exception:
@@ -382,6 +653,16 @@ class SubAgentRunner:
         if child_guard is not None:
             child_registry.register(child_guard, hooks_order={"before_tool_call": 10})
 
+        # 0029 D8: children record their own top-level session dirs, built
+        # through the same plugin-builder path as real sessions. Disabled
+        # when the parent has no recorder (sessions_dir unknown) or via
+        # subagent_dispatch.record_children: false.
+        recording = (self._dispatch_cfg.record_children
+                     and self._sessions_dir is not None)
+        if recording:
+            self._register_child_recording_plugins(
+                child_registry, child_bus, child_config, child_session_id)
+
         # Build the child AgentSession.
         from arc.runtime.loop import AgentSession
         child_session = AgentSession(
@@ -392,6 +673,15 @@ class SubAgentRunner:
             bus=child_bus,
             session_id=child_session_id,
         )
+
+        lineage: dict[str, Any] = {
+            "dispatched_from": parent_session_id,
+            "dispatch_turn": parent_turn_id,
+            "spec_name": spec.name,
+        }
+        if batch_ctx is not None:
+            lineage["batch_id"] = batch_ctx.batch_id
+            lineage["batch_index"] = batch_index
 
         # Watchdog timer — fires once after timeout_s.
         def _watchdog():
@@ -407,13 +697,36 @@ class SubAgentRunner:
         outcome_status = "ok"
         error_message: str | None = None
         final_text = ""
+        child_started = False
+        child_ended = False
         # Expose this dispatch's cancel_flag so a SIGINT (Ctrl+C) can trip it —
         # the child observes it at its next iteration boundary. See cancel.py.
         from arc.runtime.subagents import cancel as _cancel
         _cancel.register(cancel_flag)
+        if batch_ctx is not None:
+            # Batch-level cancellation (deadline / Ctrl+C on queued chunks)
+            # reaches this chunk through its own flag.
+            batch_ctx.register_chunk_flag(cancel_flag)
         try:
             with subagent_scope(), scoped(f"subagent:{spec.name}"):
                 child_session.start()
+                child_started = True
+                if recording:
+                    # Lineage: event first (the durable record), meta stamp
+                    # second (the scanner fast-path). Eager so a hard kill
+                    # mid-dispatch still leaves an attributable child.
+                    child_bus.emit(RuntimeEvent(
+                        type=EventType.SESSION_DISPATCHED,
+                        stage="SubAgentRunner",
+                        payload={
+                            "parent_session_id": parent_session_id,
+                            "parent_turn": parent_turn_id,
+                            "spec_name": spec.name,
+                            **batch_fields,
+                        },
+                        session_id=child_session_id,
+                    ))
+                    self._stamp_child_meta(child_session_id, lineage)
                 turn_outcome = child_session.run_turn(full_task)
                 final_text = turn_outcome.final_response
                 if turn_outcome.error == "cancelled" and timeout_flag.is_set():
@@ -426,6 +739,7 @@ class SubAgentRunner:
                     outcome_status = "error"
                     error_message = turn_outcome.error or "sub-agent reported failure"
                 child_session.end()
+                child_ended = True
         except Exception as exc:
             reason = classify_error(exc)
             if reason:
@@ -436,6 +750,19 @@ class SubAgentRunner:
         finally:
             timer.cancel()
             _cancel.unregister(cancel_flag)
+            if batch_ctx is not None:
+                batch_ctx.unregister_chunk_flag(cancel_flag)
+            # A recorded child must always finalize (meta ended_at, index
+            # line) even when the turn raised — and the recorder rewrites
+            # meta at end, so the lineage stamp is re-applied after.
+            if child_started and not child_ended:
+                try:
+                    with subagent_scope(), scoped(f"subagent:{spec.name}"):
+                        child_session.end()
+                except Exception:
+                    pass
+            if recording and child_started:
+                self._stamp_child_meta(child_session_id, lineage)
 
         wallclock = time.monotonic() - wall_start
 
@@ -453,6 +780,7 @@ class SubAgentRunner:
                     "tool_calls": metrics.tool_calls,
                     "wallclock_s": wallclock,
                     "output_chars": len(final_text),
+                    **batch_fields,
                 },
             ))
         else:
@@ -466,6 +794,7 @@ class SubAgentRunner:
                     "reason": outcome_status,
                     "turns": metrics.turns,
                     "wallclock_s": wallclock,
+                    **batch_fields,
                 },
                 content={"error_message": error_message},
             ))
@@ -481,6 +810,60 @@ class SubAgentRunner:
             wallclock_s=wallclock,
             retries_attempted=retries_so_far,
         )
+
+    # ── Child recording (0029 D8) ──────────────────────────────────────────
+
+    def _register_child_recording_plugins(
+        self, child_registry: HookRegistry, child_bus: EventBus,
+        child_config: Config, child_session_id: str,
+    ) -> None:
+        """Give the child a recorder (+ log_writer when the parent has one)
+        via the same build_plugins path top-level sessions use, so hook
+        priorities and quarantine semantics stay identical."""
+        from arc.config import PluginEntry, PluginsConfig
+        from arc.plugins import PluginBuildContext
+        from arc.plugins import build as build_plugins
+
+        entries = [PluginEntry(
+            name="jsonl-recorder", enabled=True, config={},
+            hooks_order={"on_session_start": 10, "on_event": 100,
+                         "on_session_end": 10},
+        )]
+        parent_log_writer = next(
+            (e for e in self._parent_config.plugins.enabled
+             if e.name == "log-writer" and e.enabled), None)
+        if parent_log_writer is not None:
+            entries.append(PluginEntry(
+                name="log-writer", enabled=True,
+                config=dict(parent_log_writer.config),
+                hooks_order=dict(parent_log_writer.hooks_order) or
+                            {"on_session_start": 20, "on_event": 110,
+                             "on_session_end": 20},
+            ))
+
+        built = build_plugins(
+            PluginsConfig(
+                failure_threshold=child_config.plugins.failure_threshold,
+                exception_message_max_chars=child_config.plugins.exception_message_max_chars,
+                enabled=entries,
+            ),
+            PluginBuildContext(
+                sessions_dir=self._sessions_dir,
+                session_id=child_session_id,
+                config_snapshot_yaml=_child_snapshot_yaml(child_config),
+                user_gate=None,
+                bus=child_bus,
+            ),
+        )
+        for b in built:
+            child_registry.register(b.instance, hooks_order=b.hooks_order)
+
+    def _stamp_child_meta(self, child_session_id: str, lineage: dict) -> None:
+        from arc.cli.wiring import stamp_session_meta
+        try:
+            stamp_session_meta(self._sessions_dir, child_session_id, lineage)
+        except Exception:
+            pass  # lineage meta is a fast-path; the event is the record
 
     # ── Child policy / config / tool construction ──────────────────────────
 
@@ -592,11 +975,80 @@ class _TransientError(Exception):
         super().__init__(repr(original))
 
 
+def _child_snapshot_yaml(child_config: Config) -> str:
+    """Serialize the child's EFFECTIVE config as a loadable config.yml.
+
+    Replay reconstructs a session from its snapshot — a recorded child must
+    replay on the config it actually ran with (spec-pinned provider/model,
+    allowlisted tools), not the parent's file. Mirrors every key the
+    `_parse_*` functions in arc/config.py require.
+    """
+    import yaml
+
+    c = child_config
+    data = {
+        "runtime": {
+            "workspace": c.runtime.workspace,
+            "max_iterations": c.runtime.max_iterations,
+            "max_tool_calls_per_turn": c.runtime.max_tool_calls_per_turn,
+            "show_thinking": c.runtime.show_thinking,
+            "log_level": c.runtime.log_level,
+            "system_prompt": c.runtime.system_prompt,
+            "iteration_cap_message": c.runtime.iteration_cap_message,
+            "tool_call_cap_message": c.runtime.tool_call_cap_message,
+            "cycle_detection_threshold": c.runtime.cycle_detection_threshold,
+            "cycle_detected_message": c.runtime.cycle_detected_message,
+        },
+        "provider": {
+            "name": c.provider.name,
+            "model": c.provider.model,
+            "api_key_env": c.provider.api_key_env,
+            "base_url": c.provider.base_url,
+            "timeout_seconds": c.provider.timeout_seconds,
+            "retry": {
+                "max_attempts": c.provider.retry.max_attempts,
+                "backoff_base_seconds": c.provider.retry.backoff_base_seconds,
+                "backoff_max_seconds": c.provider.retry.backoff_max_seconds,
+            },
+            "params": dict(c.provider.params),
+        },
+        "tools": {
+            "enabled": list(c.tools.enabled),
+            "config": {k: dict(v) for k, v in c.tools.config.items()},
+        },
+        "plugins": {
+            "failure_threshold": c.plugins.failure_threshold,
+            "exception_message_max_chars": c.plugins.exception_message_max_chars,
+            "enabled": [
+                {"name": e.name, "enabled": e.enabled,
+                 "config": dict(e.config), "hooks_order": dict(e.hooks_order)}
+                for e in c.plugins.enabled
+            ],
+        },
+        "tui": {
+            "enabled": c.tui.enabled,
+            "theme": c.tui.theme,
+            "inline_mode": c.tui.inline_mode,
+            "spinner_style": c.tui.spinner_style,
+            "prompt_prefix": c.tui.prompt_prefix,
+            "show_token_counts": c.tui.show_token_counts,
+            "show_event_count": c.tui.show_event_count,
+        },
+        "bootstrap": {
+            "create_workspace_dir": c.bootstrap.create_workspace_dir,
+            "write_example_session": c.bootstrap.write_example_session,
+        },
+    }
+    header = "# arc sub-agent child session — effective config snapshot (0029)\n"
+    return header + yaml.safe_dump(data, sort_keys=False)
+
+
 def _bridge_progress(
     event: RuntimeEvent,
     parent_bus: EventBus,
     spec_name: str,
     child_session_id: str,
+    batch_fields: dict | None = None,
 ) -> None:
     """Forward a SUMMARY of certain child events to the parent's bus as
     SUBAGENT_PROGRESS. Lets the parent's TUI + log_writer show the user
@@ -648,6 +1100,7 @@ def _bridge_progress(
             "child_session_id": child_session_id,
             "message": message,
             "child_event_type": t,
+            **(batch_fields or {}),
             **extra,
         },
     ))

@@ -12,11 +12,11 @@ Three independent mechanisms (see _design/0020-subagent-dispatch.md):
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import threading
+from dataclasses import dataclass
 from typing import Literal
 
 from arc.runtime.events import EventType
-
 
 # Transient error classifier — used by the runner to decide whether to
 # retry internally vs. surface to the parent.
@@ -69,13 +69,27 @@ class GuardOutcome:
     fired_event_type: str | None = None  # event the runner should emit on denial
 
 
+@dataclass(frozen=True)
+class Reservation:
+    """Outcome of an atomic batch quota reservation (0029)."""
+    granted: int                          # chunks that may run (0 = total denial)
+    denied_reason: str | None = None      # set when granted == 0
+    fired_event_type: str | None = None   # quota event, first denial only
+
+
 class DispatchGuard:
     """Bounds per-spec dispatch attempts per parent session.
 
     Lifecycle:
       runner constructs one DispatchGuard per session
       runner calls `try_acquire(spec)` before each dispatch
+        — or `reserve(spec, n)` for a batch (0029)
       runner calls `record_outcome(spec, status)` after each dispatch
+
+    Thread-safe (0029): batch workers record outcomes concurrently, and
+    check-then-increment must be atomic as a pair or parallel batches
+    oversubscribe the quota — hence `reserve()` rather than a lock around
+    the existing two-call sequence.
 
     The guard never emits events itself — the runner does the emission
     with full session/turn context.
@@ -83,6 +97,7 @@ class DispatchGuard:
 
     def __init__(self) -> None:
         self._counters: dict[str, _SpecCounters] = {}
+        self._lock = threading.Lock()
 
     # ── Predicates ─────────────────────────────────────────────────────────
 
@@ -115,40 +130,86 @@ class DispatchGuard:
         sees the quota error (more informative than "circuit tripped" for
         the cost-ceiling case).
         """
-        c = self._get(spec_name)
+        with self._lock:
+            c = self._get(spec_name)
 
-        # Quota check — counter has not been incremented yet.
-        if c.dispatches_used >= max_dispatches:
-            # First denial emits the event; subsequent denials are silent
-            # (the parent already saw quota_exceeded once).
-            first = not c.quota_event_emitted
-            c.quota_event_emitted = True
-            return GuardOutcome(
-                allowed=False,
-                reason=(
-                    f"sub-agent quota exceeded: {spec_name} "
-                    f"{c.dispatches_used}/{max_dispatches} dispatches used this session"
-                ),
-                fired_event_type=EventType.SUBAGENT_QUOTA_EXCEEDED if first else None,
-            )
+            # Quota check — counter has not been incremented yet.
+            if c.dispatches_used >= max_dispatches:
+                # First denial emits the event; subsequent denials are silent
+                # (the parent already saw quota_exceeded once).
+                first = not c.quota_event_emitted
+                c.quota_event_emitted = True
+                return GuardOutcome(
+                    allowed=False,
+                    reason=(
+                        f"sub-agent quota exceeded: {spec_name} "
+                        f"{c.dispatches_used}/{max_dispatches} dispatches used this session"
+                    ),
+                    fired_event_type=EventType.SUBAGENT_QUOTA_EXCEEDED if first else None,
+                )
 
-        # Circuit check.
-        if c.circuit_tripped:
-            return GuardOutcome(
-                allowed=False,
-                reason=(
-                    f"sub-agent circuit tripped: {spec_name} failed "
-                    f"{c.consecutive_failures} times in a row; locked for this session"
-                ),
-                fired_event_type=None,  # trip event was already emitted on the trip itself
-            )
+            # Circuit check.
+            if c.circuit_tripped:
+                return GuardOutcome(
+                    allowed=False,
+                    reason=(
+                        f"sub-agent circuit tripped: {spec_name} failed "
+                        f"{c.consecutive_failures} times in a row; locked for this session"
+                    ),
+                    fired_event_type=None,  # trip event was already emitted on the trip itself
+                )
 
-        return GuardOutcome(allowed=True)
+            return GuardOutcome(allowed=True)
+
+    def reserve(
+        self,
+        spec_name: str,
+        requested: int,
+        *,
+        max_dispatches: int,
+        max_consecutive_failures: int,
+    ) -> Reservation:
+        """Atomically reserve up to `requested` dispatch slots for a batch.
+
+        Clamps to remaining quota and increments the counter by the granted
+        amount in one locked step. Workers then dispatch their chunk with
+        count_against_quota=False. Same denial ordering as try_acquire:
+        quota before circuit.
+        """
+        with self._lock:
+            c = self._get(spec_name)
+
+            remaining = max_dispatches - c.dispatches_used
+            if remaining <= 0:
+                first = not c.quota_event_emitted
+                c.quota_event_emitted = True
+                return Reservation(
+                    granted=0,
+                    denied_reason=(
+                        f"sub-agent quota exceeded: {spec_name} "
+                        f"{c.dispatches_used}/{max_dispatches} dispatches used this session"
+                    ),
+                    fired_event_type=EventType.SUBAGENT_QUOTA_EXCEEDED if first else None,
+                )
+
+            if c.circuit_tripped:
+                return Reservation(
+                    granted=0,
+                    denied_reason=(
+                        f"sub-agent circuit tripped: {spec_name} failed "
+                        f"{c.consecutive_failures} times in a row; locked for this session"
+                    ),
+                )
+
+            granted = min(requested, remaining)
+            c.dispatches_used += granted
+            return Reservation(granted=granted)
 
     def record_attempt(self, spec_name: str) -> None:
         """Increment the dispatch counter. Called when a dispatch begins
         (after try_acquire returns allowed=True)."""
-        self._get(spec_name).dispatches_used += 1
+        with self._lock:
+            self._get(spec_name).dispatches_used += 1
 
     def record_outcome(
         self,
@@ -162,19 +223,20 @@ class DispatchGuard:
         Returns True if the circuit just tripped on this outcome (caller
         emits the circuit_tripped event).
         """
-        c = self._get(spec_name)
-        if status in ("error", "timeout"):
-            c.consecutive_failures += 1
-            if (
-                not c.circuit_tripped
-                and c.consecutive_failures >= max_consecutive_failures
-            ):
-                c.circuit_tripped = True
-                return True
+        with self._lock:
+            c = self._get(spec_name)
+            if status in ("error", "timeout"):
+                c.consecutive_failures += 1
+                if (
+                    not c.circuit_tripped
+                    and c.consecutive_failures >= max_consecutive_failures
+                ):
+                    c.circuit_tripped = True
+                    return True
+                return False
+            if status == "ok":
+                c.consecutive_failures = 0
+                return False
+            # status == "cancelled" — user-initiated, doesn't count toward
+            # spec reliability. Leave counters alone.
             return False
-        if status == "ok":
-            c.consecutive_failures = 0
-            return False
-        # status == "cancelled" — user-initiated, doesn't count toward
-        # spec reliability. Leave counters alone.
-        return False

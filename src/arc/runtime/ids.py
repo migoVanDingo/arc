@@ -62,3 +62,7 @@ def new_event_id() -> str:
 
 def new_tool_call_id() -> str:
     return _gen("tcl")
+
+
+def new_batch_id() -> str:
+    return _gen("bat")

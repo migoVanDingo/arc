@@ -29,6 +29,29 @@ class DiffResult:
     first_divergence_index: int | None  # event index of first mismatch, or None
 
 
+# Operational sub-agent events are filtered from comparison entirely (0029).
+# They are emitted by the live SubAgentRunner *inside* the subagent_* tool
+# execution; during replay the tool is a stub and the runner never runs, so
+# these events cannot re-emit. They're telemetry about HOW the tool result
+# was produced — the parent's model-visible truth (tool.call.started/
+# completed/failed for the subagent_* call) stays in the comparison. The
+# child-side session.dispatched lineage event rides the same rule.
+#
+# plugin.tools_registered is filtered for the same structural reason: replay
+# disables ALL tool merges (the stub registry already holds every recorded
+# tool name — see _cmd_replay), so live-session registration events can
+# never re-emit. Pre-existing latent gap for any session with contributed
+# tools; surfaced by the 0029 dispatch replay regression.
+_OPERATIONAL_PREFIXES = ("subagent.",)
+_OPERATIONAL_TYPES = frozenset({"session.dispatched", "plugin.tools_registered"})
+
+
+def is_operational_event(event: dict) -> bool:
+    t = event.get("type", "")
+    return t in _OPERATIONAL_TYPES or any(
+        t.startswith(p) for p in _OPERATIONAL_PREFIXES)
+
+
 def diff_event_logs(
     original: Path,
     replayed: Path,
@@ -38,8 +61,8 @@ def diff_event_logs(
     Both paths must exist. If either is empty, that's a divergence by
     definition (one had events, the other didn't).
     """
-    a = _load_events(original)
-    b = _load_events(replayed)
+    a = [e for e in _load_events(original) if not is_operational_event(e)]
+    b = [e for e in _load_events(replayed) if not is_operational_event(e)]
     a_norm = [normalize_event(e, i) for i, e in enumerate(a)]
     b_norm = [normalize_event(e, i) for i, e in enumerate(b)]
 
