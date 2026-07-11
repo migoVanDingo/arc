@@ -426,7 +426,15 @@ The following are deliberate omissions, each a future capability plugin:
 - **No workspace snapshotting** for branch/replay (filesystem is forward-only)
 
 Sub-agents (single-agent no longer) landed in 0020 — scoped child agents the
-parent dispatches as a tool; see `arc subagents`.
+parent dispatches as a tool; see `arc subagents`. 0029 added **parallel
+fan-out**: the model passes `tasks: []` instead of `task` on any
+`subagent_*` tool and the chunks run on a bounded thread pool
+(`subagent_dispatch.max_parallel`), joining as index-ordered settled JSON
+with per-chunk status — partial failure is data, not an exception. Children
+record their own session dirs with `session.dispatched` lineage, so the
+timeline draws fan-out lanes and every child is independently replayable.
+Fan-out is for read/analyze work: chunks share the workspace, so no
+concurrent writes (container isolation is 0024's job).
 
 Each of these is a capability plugin waiting to be built when there's a real need.
 
@@ -456,6 +464,7 @@ Each of these is a capability plugin waiting to be built when there's a real nee
 | 5.0 — Sub-agents | ✅ | Dispatch as a tool, per-spec guards, GCS spillover + video sub-agent (`_design/0020`–`0022`) |
 | 5.1 — Setup hub | ✅ | Sidebar+content `arc setup`, themes (`_design/0023`) |
 | 5.2 — MCP client | ✅ | `mcp` plugin bridges external MCP servers (stdio + HTTP) into the registry; `arc mcp` (`_design/0025`) |
+| 5.6 — Parallel sub-agent dispatch | ✅ | `tasks[]` batch fan-out on a bounded pool; recorded children + timeline dispatch lanes; thread-safe bus; replay operational-event filter (`_design/0029`) |
 | 5.3 — Container orchestration | design | Job-dispatch engine backends over a Docker service (`_design/0024`) |
 | 6.x — Capability plugins | future | sandbox isolation, planner, RAG |
 

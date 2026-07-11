@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 # Edge kinds, in the order the design's meta-stamp table lists them.
-EDGE_KINDS = ("branch", "resume", "retry", "replay", "rerun")
+EDGE_KINDS = ("branch", "resume", "retry", "replay", "rerun", "dispatch")
 
 
 @dataclass
@@ -70,6 +70,12 @@ class SessionNode:
     rerun_of: str | None = None
     retry_of_turn: int | None = None
     provider_override: dict | None = None
+    # Sub-agent child lineage (0029): parent sid + batch fields for fan-out
+    # chunks. spec_name labels the lane.
+    dispatched_from: str | None = None
+    batch_id: str | None = None
+    batch_index: int | None = None
+    spec_name: str | None = None
 
     parent_missing: bool = False  # parent sid referenced but not on disk
     turns: list[TurnNode] = field(default_factory=list)
@@ -93,6 +99,10 @@ class SessionNode:
             "rerun_of": self.rerun_of,
             "retry_of_turn": self.retry_of_turn,
             "provider_override": self.provider_override,
+            "dispatched_from": self.dispatched_from,
+            "batch_id": self.batch_id,
+            "batch_index": self.batch_index,
+            "spec_name": self.spec_name,
             "parent_missing": self.parent_missing,
             "turns": [t.to_dict() for t in self.turns],
         }

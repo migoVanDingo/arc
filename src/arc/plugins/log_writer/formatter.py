@@ -464,9 +464,47 @@ def _fmt_subagent_retry_attempted(e: RuntimeEvent, n: int) -> list[tuple[str, in
 
 def _fmt_subagent_progress(e: RuntimeEvent, n: int) -> list[tuple[str, int, str]]:
     p = e.payload
+    idx = p.get("batch_index")
+    tag = f"[{p.get('spec_name', '?')}#{idx}]" if idx is not None \
+        else f"[{p.get('spec_name', '?')}]"
     return [
         ("arc.subagent", logging.DEBUG,
-         f"    [{p.get('spec_name', '?')}] {p.get('message', '?')}"),
+         f"    {tag} {p.get('message', '?')}"),
+    ]
+
+
+def _fmt_subagent_batch_started(e: RuntimeEvent, n: int) -> list[tuple[str, int, str]]:
+    p = e.payload
+    clamp = p.get("n_clamped", 0) or 0
+    clamp_tag = f" ({clamp} clamped by quota)" if clamp else ""
+    return [
+        ("arc.subagent", logging.INFO,
+         f"  {ARROW_IN} subagent {p.get('spec_name', '?')} batch "
+         f"{str(p.get('batch_id', '?'))[:14]}… — {p.get('n_tasks', '?')} chunks, "
+         f"pool {p.get('max_parallel', '?')}{clamp_tag}"),
+    ]
+
+
+def _fmt_subagent_batch_settled(e: RuntimeEvent, n: int) -> list[tuple[str, int, str]]:
+    p = e.payload
+    return [
+        ("arc.subagent", logging.INFO,
+         f"  {ARROW_OUT} subagent {p.get('spec_name', '?')} batch settled — "
+         f"{p.get('n_ok', 0)} ok / {p.get('n_error', 0)} error / "
+         f"{p.get('n_timeout', 0)} timeout / {p.get('n_cancelled', 0)} cancelled, "
+         f"${p.get('total_cost_usd', 0):.4f}, {p.get('wallclock_s', 0):.1f}s"),
+    ]
+
+
+def _fmt_session_dispatched(e: RuntimeEvent, n: int) -> list[tuple[str, int, str]]:
+    p = e.payload
+    batch = ""
+    if p.get("batch_id"):
+        batch = f" [batch {str(p['batch_id'])[:14]}… #{p.get('batch_index')}]"
+    return [
+        ("arc.session", logging.INFO,
+         f"  dispatched by {str(p.get('parent_session_id', '?'))[:14]}… "
+         f"(spec {p.get('spec_name', '?')}){batch}"),
     ]
 
 
@@ -559,6 +597,9 @@ _DISPATCH = {
     EventType.SUBAGENT_CIRCUIT_TRIPPED: _fmt_subagent_circuit_tripped,
     EventType.SUBAGENT_RETRY_ATTEMPTED: _fmt_subagent_retry_attempted,
     EventType.SUBAGENT_PROGRESS: _fmt_subagent_progress,
+    EventType.SUBAGENT_BATCH_STARTED: _fmt_subagent_batch_started,
+    EventType.SUBAGENT_BATCH_SETTLED: _fmt_subagent_batch_settled,
+    EventType.SESSION_DISPATCHED: _fmt_session_dispatched,
     EventType.MCP_SERVERS_CONFIGURED: _fmt_mcp_servers_configured,
     EventType.MCP_SERVER_CONNECTED: _fmt_mcp_server_connected,
     EventType.MCP_SERVER_DISCONNECTED: _fmt_mcp_server_disconnected,

@@ -7,9 +7,9 @@ of: **the runtime mediates, the model drives, plugins extend.**
 | | |
 |---|---|
 | Source | ~19,600 lines Python |
-| Tests | 835 unit passing (+ real-API integration, auto-skip without keys) |
+| Tests | 861 unit passing (+ real-API integration, auto-skip without keys) |
 | Providers | Gemini + Vertex Gemini (`google-genai`), Anthropic, Ollama, llama.cpp (OpenAI-compat) |
-| Sub-agents | dispatch as a tool (0020); external specs via `arc.subagents` entry-point |
+| Sub-agents | dispatch as a tool (0020); parallel `tasks[]` fan-out (0029); external specs via `arc.subagents` entry-point |
 | MCP | consumes external MCP servers via the built-in `mcp` plugin (0025) |
 | TUI | prompt_toolkit + Rich, inline mode (scrollback works) |
 | Persistence | None — each session is a self-contained dir under `$ARC_HOME/sessions/<sid>/` |
@@ -255,6 +255,29 @@ interactive print. Both use the comment-preserving writer at
 - **Sub-agent cost** resolves via a curated static fallback in `tui/pricing.py`
   (`_STATIC_RATES`) when the LiteLLM fetch fails or the model is too new
   (gemini-3.5-flash). Keep rates in sync with provider price pages.
+- **Batch dispatch config lives in the top-level `subagent_dispatch:` block,
+  NOT under `subagents:`** — that block is strictly `spec_name -> mapping`
+  and a scalar key fails its parser. `max_parallel`, `stagger_ms`,
+  `batch_timeout_s`, `batch_max_cost_usd`, `record_children` (0029).
+- **Replay diff filters operational events** (`replay/diff.py::
+  is_operational_event`): all `subagent.*`, `session.dispatched`, and
+  `plugin.tools_registered`. These are emitted live by the runner / tool
+  merges, which replay deliberately never re-runs — leaving them in the
+  comparison makes every dispatch session diverge. Don't record
+  model-visible truth in a filtered event type.
+- **Batch cancellation is cooperative** (0029 D4): flags are observed at
+  the child's next `pause_check` (iteration boundary). A one-shot child
+  mid-`provider.chat()` at the batch deadline COMPLETES (`ok`) — only
+  multi-iteration children and queued chunks settle `cancelled`. Cost
+  budgets check at chunk start; overshoot bound ≈ `max_parallel` chunks.
+- **`EventBus.emit` holds an RLock across the whole observer fire** (0029).
+  Don't add long-running work to `on_event` hooks — it serializes every
+  emitter, including batch workers.
+- **Sub-agent children record their own top-level session dirs** (0029,
+  `record_children`) with a `session.dispatched` first event + meta lineage
+  (`dispatched_from`, `batch_id`, `batch_index`, `spec_name`). The runner
+  learns the sessions dir by walking the parent registry for the recorder —
+  no parent recorder ⇒ children silently don't record.
 
 ## User preferences (carried across sessions)
 
@@ -270,6 +293,7 @@ interactive print. Both use the comment-preserving writer at
 
 | Phase | Doc | What landed |
 |---|---|---|
+| 5.6 | `_design/0029-parallel-subagent-dispatch.md` | Parallel sub-agent dispatch: `tasks[]` batch on `subagent_*` tools (bounded pool, index-ordered settled JSON, atomic quota clamp, cooperative budgets), locked event bus, children recorded as top-level sessions with `session.dispatched` lineage, timeline `dispatch` edges, replay operational-event filter (fixes two latent 0020 replay gaps). Config: top-level `subagent_dispatch:` block. Deviations: `_deviations/0003`. |
 | 5.5 | `_design/0028-rewind-model-compose.md` | Staged branch intent: `/rewind` × `/model` compose (branch at turn N on a different model, either order), `/rewind N prov/X` + `/retry prov/X` sugar, `/model` becomes branch-on-submit (no more zero-turn swap branches), ⑇ badge on timeline lanes. Deviations: `_deviations/0002`. |
 | 5.4 | `_design/0027-visual-timeline.md` | Visual session timeline: `arc.timeline` package (scan/summarize/detail/render) projects the session forest into self-contained static HTML (`sessions/timeline.html` + per-session `session.html`); `timeline` builtin plugin regenerates on session end; `arc timeline [--open] [--rebuild]`. Lineage meta-first with `session.branched` event fallback. Phase e (diff panel + divergence badges) pending. |
 | 5.3 | `_design/0026-interactive-time-travel.md` | In-TUI time travel: `/rewind` (arrow-key turn walker, branch-on-submit), `/retry`, `/model` (session-scoped provider swap, effective-config snapshot), tabs (`/tab`, alt+1..9, `tui.tabs_max`). Lineage via `stamp_session_meta` + `session.branched`/`provider.swapped` events. |

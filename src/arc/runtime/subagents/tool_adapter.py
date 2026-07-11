@@ -31,7 +31,11 @@ class SubAgentTool:
         self.description = (
             f"{spec.description}  "
             f"[sub-agent: pinned to {spec.provider}/{spec.model}; "
-            f"returns JSON {{status, output, error, child_session_id, metrics}}]"
+            f"returns JSON {{status, output, error, child_session_id, metrics}}. "
+            f"For independent chunks pass `tasks` (a list) instead of `task` — "
+            f"they run in parallel and return a settled JSON array with "
+            f"per-chunk status. Parallel chunks share the workspace: fan out "
+            f"read/analyze work only, never concurrent writes.]"
         )
 
     @property
@@ -46,28 +50,71 @@ class SubAgentTool:
                         "transcript."
                     ),
                 },
+                "tasks": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Alternative to `task`: independent task chunks to run "
+                        "in PARALLEL (one sub-agent each, bounded pool). Results "
+                        "return index-ordered with per-chunk status — failed "
+                        "chunks don't fail the batch. Read/analyze work only; "
+                        "chunks share the workspace, so no concurrent writes."
+                    ),
+                },
                 "context_bundle": {
                     "type": "string",
                     "description": (
                         "Optional. Additional context the sub-agent needs that "
                         "wouldn't fit in `task` (e.g., a snippet of code to analyze, "
-                        "a list of file paths). Prepended to the task."
+                        "a list of file paths). Prepended to the task (every chunk "
+                        "when using `tasks`)."
                     ),
                 },
             },
-            required=["task"],
+            required=[],
         )
 
     def execute(self, input: dict[str, Any]) -> str:
-        task = str(input.get("task", "")).strip()
-        if not task:
-            raise ToolError("`task` is required and must be non-empty")
+        task = input.get("task")
+        tasks = input.get("tasks")
+        if task is not None and tasks is not None:
+            raise ToolError("pass either `task` or `tasks`, not both")
+
         context_bundle = input.get("context_bundle")
         if context_bundle is not None and not isinstance(context_bundle, str):
             raise ToolError("`context_bundle` must be a string when provided")
 
         parent_sid = current_session_id() or ""
         parent_tid = current_turn_id()
+
+        # ── Batch path (0029): settles with partials, never raises for
+        #    per-chunk failure. ToolError only for schema errors and total
+        #    denial (quota exhausted / circuit tripped → nothing ran).
+        if tasks is not None:
+            if not isinstance(tasks, list) or not tasks:
+                raise ToolError("`tasks` must be a non-empty list of strings")
+            clean = [str(t).strip() for t in tasks]
+            if any(not t for t in clean):
+                raise ToolError("`tasks` entries must be non-empty strings")
+
+            batch = self._runner.dispatch_many(
+                self._spec.name,
+                clean,
+                context_bundle=context_bundle if context_bundle else None,
+                parent_session_id=parent_sid,
+                parent_turn_id=parent_tid,
+            )
+            if batch.granted == 0:
+                raise ToolError(
+                    f"sub-agent {self._spec.name} batch denied: "
+                    f"{batch.denied_reason}"
+                )
+            return batch.to_tool_result()
+
+        # ── Single path: unchanged contract — non-ok raises ToolError.
+        task = str(task or "").strip()
+        if not task:
+            raise ToolError("`task` is required and must be non-empty")
 
         result = self._runner.dispatch(
             self._spec.name,

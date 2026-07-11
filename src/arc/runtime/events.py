@@ -125,6 +125,16 @@ class EventType:
     # sees the dispatched/returned pair as a single tool call).
     SUBAGENT_PROGRESS = "subagent.progress"
 
+    # Parallel batch dispatch (0029). Parent bus. One started/settled pair
+    # brackets the fan-out; per-chunk lifecycle reuses the 0020 events above
+    # (payloads gain batch_id + batch_index).
+    SUBAGENT_BATCH_STARTED = "subagent.batch.started"
+    SUBAGENT_BATCH_SETTLED = "subagent.batch.settled"
+    # Child-side lineage (0029): first event in a recorded child session —
+    # {parent_session_id, parent_turn, spec_name, batch_id, batch_index}.
+    # The meta.json stamp is the scanner fast-path; this is the durable record.
+    SESSION_DISPATCHED = "session.dispatched"
+
     # MCP client integration (0025). arc consuming external MCP servers.
     #   MCP_SERVERS_CONFIGURED — bridge start: which servers are enabled/known
     #   MCP_SERVER_CONNECTED / _DISCONNECTED — per-server connection lifecycle

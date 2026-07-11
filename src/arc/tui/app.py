@@ -103,6 +103,8 @@ class TUIApp:
         self._prompt_fn = prompt_fn  # None → use prompt_toolkit at .run() time
         self._status: Status | None = None
         self._event_count = 0
+        # Live batch fan-out counters, keyed by batch_id (0029)
+        self._batch_progress: dict[str, dict] = {}
         # Pricing lookup — built lazily on first toolbar evaluation
         self._pricing = None
 
@@ -375,11 +377,46 @@ class TUIApp:
                 "[arc.warning]⚠ cycle detected — forcing wrap-up[/arc.warning]"
             )
 
+        elif t == EventType.SUBAGENT_BATCH_STARTED:
+            p = event.payload
+            self._stop_status()
+            bid = p.get("batch_id", "")
+            self._batch_progress[bid] = {
+                "spec": p.get("spec_name", "?"),
+                "n": int(p.get("n_tasks", 0)),
+                "done": 0, "failed": 0, "cost": 0.0,
+            }
+            clamp = int(p.get("n_clamped", 0) or 0)
+            clamp_tag = f"  [arc.warning]({clamp} clamped by quota)[/arc.warning]" if clamp else ""
+            self._console.print(
+                f"[arc.subagent.name]⑂ subagent {p.get('spec_name', '?')} batch[/arc.subagent.name] "
+                f"[arc.dim]— {p.get('n_tasks', '?')} chunks, "
+                f"pool {p.get('max_parallel', '?')}[/arc.dim]{clamp_tag}"
+            )
+            self._start_status(
+                f"batch {p.get('spec_name', '?')} 0/{p.get('n_tasks', '?')}",
+                style="arc.subagent.name",
+            )
+
+        elif t == EventType.SUBAGENT_BATCH_SETTLED:
+            p = event.payload
+            self._stop_status()
+            self._batch_progress.pop(p.get("batch_id", ""), None)
+            self._console.print(
+                f"[arc.subagent.name]⑂ batch {p.get('spec_name', '?')} settled[/arc.subagent.name] "
+                f"[arc.dim]— {p.get('n_ok', 0)} ok · {p.get('n_error', 0)} error · "
+                f"{p.get('n_timeout', 0)} timeout · {p.get('n_cancelled', 0)} cancelled · "
+                f"${p.get('total_cost_usd', 0):.4f} · {p.get('wallclock_s', 0):.1f}s[/arc.dim]"
+            )
+
         elif t == EventType.SUBAGENT_DISPATCHED:
             # Sub-agent dispatch started. Print a header line and start a
             # spinner; progress events will keep updating its message until
-            # SUBAGENT_RETURNED/ABORTED stops it.
+            # SUBAGENT_RETURNED/ABORTED stops it. Batch chunks skip the
+            # header — the aggregated batch line carries the story.
             p = event.payload
+            if p.get("batch_id"):
+                return
             self._stop_status()
             self._console.print(render.render_subagent_dispatched(
                 spec_name=p.get("spec_name", "?"),
@@ -401,6 +438,13 @@ class TUIApp:
             spec = p.get("spec_name", "?")
             msg = p.get("message", "...")
             cet = p.get("child_event_type", "")
+            batch = self._batch_progress.get(p.get("batch_id", ""))
+            if batch is not None and p.get("batch_index") is not None:
+                # Batch chunks: prefix activity by chunk, keep the spinner on
+                # the aggregate counter (delivery is serialized by the bus
+                # emit lock — 0029).
+                spec = f"{spec}[{p.get('batch_index')}/{batch['n']}]"
+                msg = f"[{p.get('batch_index')}/{batch['n']}] {msg}"
             # Stream the child's tool activity into the scrollback (opt-out via
             # tui.subagent_activity) so the user sees what a sub-agent is doing,
             # not just a spinner. Tool starts + failures make a clean trace;
@@ -427,8 +471,10 @@ class TUIApp:
                 )
 
         elif t == EventType.SUBAGENT_RETURNED:
-            self._stop_status()
             p = event.payload
+            if self._render_batch_chunk_done(p, failed=False):
+                return
+            self._stop_status()
             self._console.print(render.render_subagent_done(
                 spec_name=p.get("spec_name", "?"),
                 status=p.get("status", "ok"),
@@ -439,8 +485,10 @@ class TUIApp:
             ))
 
         elif t == EventType.SUBAGENT_ABORTED:
-            self._stop_status()
             p = event.payload
+            if self._render_batch_chunk_done(p, failed=True):
+                return
+            self._stop_status()
             self._console.print(render.render_subagent_done(
                 spec_name=p.get("spec_name", "?"),
                 status=p.get("reason", "aborted"),
@@ -469,6 +517,24 @@ class TUIApp:
                 f"[arc.dim]subagent {p.get('spec_name', '?')} transient retry "
                 f"#{p.get('attempt', '?')} ({p.get('error_class', '?')})[/arc.dim]"
             )
+
+    def _render_batch_chunk_done(self, p: dict, *, failed: bool) -> bool:
+        """Aggregate a batch chunk's completion into the batch progress line.
+        Returns True when the event belonged to a live batch (handled)."""
+        batch = self._batch_progress.get(p.get("batch_id", ""))
+        if batch is None:
+            return False
+        batch["done"] += 1
+        if failed and p.get("reason") != "cancelled":
+            batch["failed"] += 1
+        batch["cost"] += float(p.get("cost_usd", 0.0) or 0.0)
+        failed_tag = f" · {batch['failed']} failed" if batch["failed"] else ""
+        line = (f"⑂ batch {batch['spec']} {batch['done']}/{batch['n']} done"
+                f"{failed_tag} · ${batch['cost']:.4f}")
+        self._stop_status()
+        self._console.print(f"[arc.dim]{line}[/arc.dim]")
+        self._start_status(line, style="arc.subagent.name")
+        return True
 
     # ── Slash commands ─────────────────────────────────────────────────────
 

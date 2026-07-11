@@ -30,7 +30,6 @@ from arc.runtime.hooks import (
     Cancelled,
     ContentBlock,
     LLMRequest,
-    LLMResponse,
     Message,
     PauseRequested,
     SessionContext,
@@ -220,9 +219,9 @@ class AgentSession:
 
         # Import here to avoid pulling subagents into the loop's
         # module-level imports (and any subsequent import-time circularity).
+        from arc.runtime.subagents.runner import SubAgentRunner
         from arc.runtime.subagents.tool_adapter import SubAgentTool
         from arc.runtime.subagents.tripwire import inside_subagent
-        from arc.runtime.subagents.runner import SubAgentRunner
 
         if inside_subagent():
             # Layer 1 — child sessions get zero sub-agent tools.
@@ -230,20 +229,19 @@ class AgentSession:
 
         # Build the per-session runner once, share across all SubAgentTool
         # instances so guard state (quota, circuit) is unified per spec.
-        # arc_home / sessions_dir are needed for the child session dir;
-        # pull from config/workspace if available. The runner doesn't
-        # actually write to disk in v0.1 (child plugins are empty), so
-        # passing Path(".") as a placeholder is acceptable.
+        # sessions_dir comes from the parent's recorder (0029: children
+        # record their own session dirs beside the parent's); None when the
+        # parent has no recorder — child recording then no-ops.
         from pathlib import Path
         arc_home = Path(self.config.runtime.workspace)
-        sessions_dir = arc_home
         self._subagent_runner = SubAgentRunner(
             registry=self.subagent_registry,
             parent_bus=self.bus,
             parent_tools=self.tools,
             parent_config=self.config,
             arc_home=arc_home,
-            sessions_dir=sessions_dir,
+            sessions_dir=self._recorder_sessions_dir(),
+            dispatch_config=self.config.subagent_dispatch,
         )
 
         added: list[str] = []
@@ -262,6 +260,18 @@ class AgentSession:
                 stage="AgentSession",
                 payload={"tools": added, "source": "subagents"},
             ))
+
+    def _recorder_sessions_dir(self):
+        """The parent recorder's sessions/ dir, or None without a recorder.
+        Same registry-walk the TUI uses (`_find_sessions_dir`)."""
+        for _hook, chain in self.registry._chains.items():
+            for _priority, name, method in chain:
+                if name == "jsonl-recorder":
+                    plugin = getattr(method, "__self__", None)
+                    session_dir = getattr(plugin, "_session_dir", None)
+                    if session_dir is not None:
+                        return session_dir.parent
+        return None
 
     def end(self) -> None:
         """Finalize the session.
